@@ -21,7 +21,7 @@ setup(
     license="MIT",
     entry_points={
         "console_scripts": [
-                "px4_offboard_node = " + package_name + ".movement:main",
+                "px4_movement_node = " + package_name + ".movement:main",
         ],
     },
 )

@@ -2,22 +2,23 @@
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ValidityPolicy, HistoryPolicy, DepthPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, HistoryPolicy
 
 from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleStatus
 
 
 class PX4OffboardTakeoff(Node):
     def __init__(self):
-        super().__init__('px4_offboard_control')
+        super().__init__("px4_movement_node")
 
         self.declare_parameter('target_altitude', -2.0)
         self.target_alt = self.get_parameter('target_altitude').get_parameter_value().double_value
 
         qos_profile = QoSProfile(
-            reliability=ValidityPolicy.BEST_EFFORT,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
             history=HistoryPolicy.KEEP_LAST,
-            depth=5
+            depth=1
         )
 
         self.offboard_control_mode_pub = self.create_publisher(
@@ -28,7 +29,7 @@ class PX4OffboardTakeoff(Node):
             VehicleCommand, '/fmu/in/vehicle_command', 10)
 
         self.vehicle_status_sub = self.create_subscription(
-            VehicleStatus, '/fmu/out/vehicle_status', self.vehicle_status_callback, qos_profile)
+            VehicleStatus, '/fmu/out/vehicle_status_v4', self.vehicle_status_callback, qos_profile)
 
         self.nav_state = VehicleStatus.NAVIGATION_STATE_MAX
         self.arming_state = VehicleStatus.ARMING_STATE_DISARMED
@@ -51,14 +52,16 @@ class PX4OffboardTakeoff(Node):
             return
 
         if self.nav_state != VehicleStatus.NAVIGATION_STATE_OFFBOARD:
-            self.get_logger().info("Requesting Offboard Flight Mode...")
+            return
+            """self.get_logger().info("Requesting Offboard Flight Mode...")
             self.publish_vehicle_command(
                 VehicleCommand.VEHICLE_CMD_DO_SET_MODE, 
                 param1=1.0,
                 param2=6.0
             )
+            return"""
 
-        elif self.arming_state != VehicleStatus.ARMING_STATE_ARMED:
+        if self.arming_state != VehicleStatus.ARMING_STATE_ARMED:
             self.get_logger().info("Requesting Arming Sequence...")
             self.publish_vehicle_command(
                 VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 
@@ -79,7 +82,7 @@ class PX4OffboardTakeoff(Node):
         msg = TrajectorySetpoint()
         msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
         
-        msg.position = [0.0, 0.0, self.target_alt]
+        msg.position = [0.0, 0.0, 0.0]#self.target_alt]
         msg.yaw = 0.0
         
         self.trajectory_setpoint_pub.publish(msg)
