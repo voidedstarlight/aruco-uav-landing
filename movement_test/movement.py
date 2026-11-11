@@ -44,7 +44,7 @@ class PX4OffboardTakeoff(Node):
 
     def vehicle_status_callback(self, msg: VehicleStatus):
         if not self.is_ready:
-            self.logger().info("Received vehicle status message, ready to send offboard signals")
+            self.get_logger().info("Received vehicle status message, ready to send offboard signals")
             self.is_ready = True
 
         self.is_offboard_mode = msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD
