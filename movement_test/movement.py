@@ -6,6 +6,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, HistoryPo
 
 from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleStatus
 
+import os
 
 class PX4OffboardTakeoff(Node):
     def __init__(self):
@@ -45,6 +46,7 @@ class PX4OffboardTakeoff(Node):
     def vehicle_status_callback(self, msg: VehicleStatus):
         if not self.is_ready:
             self.get_logger().info("Received vehicle status message, ready to send offboard signals")
+            os.system("/home/console/movement_test_ws/src/movement_test/venv/bin/python /home/console/movement_test_ws/src/movement_test/scripts/pypylon_record.py 360 &")
             self.is_ready = True
 
         self.is_offboard_mode = msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD
