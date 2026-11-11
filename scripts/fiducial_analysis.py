@@ -79,6 +79,5 @@ try:
             
         grab_result.Release()
 finally:
-    # 4. Clean up resources
     camera.StopGrabbing()
     camera.Close()
