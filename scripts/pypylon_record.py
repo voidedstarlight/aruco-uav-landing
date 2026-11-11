@@ -1,8 +1,13 @@
 from pypylon import pylon
 import cv2
+import sys
 
 FPS = 30
-DURATION_SEC = 10
+DURATION_SEC = 30
+
+try:
+    DURATION_SEC = float(sys.argv[1])
+except: pass
 
 camera = pylon.InstantCamera(pylon.TlFactory.GetInstance().CreateFirstDevice())
 camera.Open()
