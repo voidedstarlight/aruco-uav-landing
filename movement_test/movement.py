@@ -43,7 +43,9 @@ class PX4OffboardTakeoff(Node):
         self.get_logger().info(f"PX4 Offboard Node initialized with target altitude: {-self.target_alt}m")
 
     def vehicle_status_callback(self, msg: VehicleStatus):
-        if not self.is_ready: self.is_ready = True
+        if not self.is_ready:
+            self.logger().info("Received vehicle status message, ready to send offboard signals")
+            self.is_ready = True
 
         self.is_offboard_mode = msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD
         self.is_armed_state = msg.arming_state == VehicleStatus.ARMING_STATE_ARMED
