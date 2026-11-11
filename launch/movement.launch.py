@@ -13,7 +13,7 @@ def generate_launch_description():
             output='screen',
             emulate_tty=True,
             parameters=[
-                {'target_altitude': -2.0},
+                {'target_altitude': -6.0},
             ]
         )
     ])
