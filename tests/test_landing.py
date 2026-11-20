@@ -99,7 +99,9 @@ class ControlTest(unittest.TestCase):
         np.testing.assert_allclose(self.msg.position, [11.875, -4., -2.])
         self.tick([2., 1., 2.])
         step = np.array(self.msg.position[:2]) - self.pos[:2]
-        self.assertAlmostEqual(np.linalg.norm(step), self.node.xy_step)
+        # PX4 serializes absolute NED coordinates as float32 before subtraction.
+        position_ulp = np.spacing(np.float32(np.max(np.abs(self.pos[:2]))))
+        self.assertAlmostEqual(np.linalg.norm(step), self.node.xy_step, delta=position_ulp)
         for field in (self.msg.velocity, self.msg.acceleration, self.msg.jerk):
             self.assertTrue(np.isnan(field).all())
         self.assertTrue(np.isnan(self.msg.yaw))

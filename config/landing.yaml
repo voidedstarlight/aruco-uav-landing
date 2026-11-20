@@ -1,14 +1,15 @@
 /**:
   ros__parameters:
-    # Replace the zeros with measurements from the active Basler stream.
-    image_width_px: 0
-    image_height_px: 0
+    # daA1920-160uc S/N 41982089. Active ROI starts at sensor pixel (8, 8).
+    image_width_px: 1920
+    image_height_px: 1200
+    # Replace both placeholders with a ChArUco fit for this lens and ROI.
     camera_matrix: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     distortion_coefficients: [0.0, 0.0, 0.0, 0.0, 0.0]
-    marker_length_m: 0.0  # outer black square, excluding the white margin
-    marker_id: 0
+    marker_length_m: 0.0  # pending physical measurement of the landing tag's outer black square
+    marker_id: 8  # DICT_4X4_50 marker observed in the recording and on the bench
 
-    # Camera optical axes to body FRD, row-major. Image top points forward.
+    # Nominal mount and offset pending physical verification. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     camera_offset_body_m: [0.0, 0.0, 0.0]  # vehicle reference to optical centre
     camera_fps: 10.0
