@@ -1,0 +1,24 @@
+/**:
+  ros__parameters:
+    # Replace the zeros with measurements from the active Basler stream.
+    image_width_px: 0
+    image_height_px: 0
+    camera_matrix: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    distortion_coefficients: [0.0, 0.0, 0.0, 0.0, 0.0]
+    marker_length_m: 0.0  # outer black square, excluding the white margin
+    marker_id: 0
+
+    # Camera optical axes to body FRD, row-major. Image top points forward.
+    camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    camera_offset_body_m: [0.0, 0.0, 0.0]  # vehicle reference to optical centre
+    camera_fps: 10.0
+    exposure_us: 50000.0
+    max_reprojection_rms_px: 2.0
+
+    # Acquisition z in local NED. Set 0.0 for entry from an existing hover.
+    target_altitude: -6.0
+    gradient_gain: 0.5
+    max_horizontal_step_m: 0.25
+    max_down_step_m: 0.12
+    align_radius_m: 0.12
+    handoff_height_m: 0.55  # vehicle reference to pad plane
