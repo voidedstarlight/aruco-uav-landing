@@ -14,7 +14,8 @@ from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
-from .fiducial import BaslerWorker, PadDetector
+from .basler_camera import BaslerWorker
+from .fiducial import PadDetector
 
 
 FRAME_AGE = 0.35       # seconds, including vision processing
@@ -92,7 +93,7 @@ class FiducialLanding(Node):
         self.align_radius = positive("align_radius_m", 0.12)
         self.handoff = positive("handoff_height_m", 0.55)
 
-        self.camera = BaslerWorker(detector, positive("camera_fps", 10.),
+        self.camera = BaslerWorker(detector.translation, positive("camera_fps", 10.),
                                    positive("exposure_us", 50000.), self.get_logger())
         self.positions = deque(maxlen=128)
         self.attitudes = deque(maxlen=128)
