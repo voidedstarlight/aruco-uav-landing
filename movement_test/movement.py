@@ -16,7 +16,7 @@ from rclpy.qos import qos_profile_sensor_data
 
 from .basler_camera import BaslerWorker
 from .fiducial import PadDetector
-from .px4 import armed_offboard, topic
+from .px4 import VEHICLE_STATUS_TOPIC, armed_offboard, topic
 
 
 FRAME_AGE = 0.35       # seconds, including vision processing
@@ -106,7 +106,7 @@ class FiducialLanding(Node):
             TrajectorySetpoint, topic("in/trajectory_setpoint", TrajectorySetpoint), 1)
         self.command_pub = self.create_publisher(
             VehicleCommand, topic("in/vehicle_command", VehicleCommand), 1)
-        self.create_subscription(VehicleStatus, topic("out/vehicle_status", VehicleStatus),
+        self.create_subscription(VehicleStatus, VEHICLE_STATUS_TOPIC,
                                  self.on_status, qos_profile_sensor_data)
         self.create_subscription(VehicleLocalPosition, topic("out/vehicle_local_position", VehicleLocalPosition),
                                  self.on_position, qos_profile_sensor_data)

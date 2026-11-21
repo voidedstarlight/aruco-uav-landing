@@ -2,6 +2,9 @@
 from px4_msgs.msg import VehicleStatus
 
 
+VEHICLE_STATUS_TOPIC = "/fmu/out/vehicle_status_v4"
+
+
 def topic(path, msg_type):
     version = getattr(msg_type, "MESSAGE_VERSION", 0)
     return f"/fmu/{path}_v{version}" if version else f"/fmu/{path}"

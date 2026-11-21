@@ -10,7 +10,7 @@ from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
-from .px4 import armed_offboard, topic
+from .px4 import VEHICLE_STATUS_TOPIC, armed_offboard, topic
 
 # PX4 timestamps and these intervals are in microseconds.
 STATUS_AGE = 1_500_000
@@ -36,13 +36,12 @@ class UnaidedLanding(Node):
             TrajectorySetpoint, topic("in/trajectory_setpoint", TrajectorySetpoint), 1)
         self.command_pub = self.create_publisher(
             VehicleCommand, topic("in/vehicle_command", VehicleCommand), 1)
-        for name, msg_type, callback in (
-            ("vehicle_status", VehicleStatus, self.on_status),
-            ("vehicle_local_position", VehicleLocalPosition, self.on_position),
-            ("vehicle_land_detected", VehicleLandDetected, self.on_land),
+        for path, msg_type, callback in (
+            (VEHICLE_STATUS_TOPIC, VehicleStatus, self.on_status),
+            (topic("out/vehicle_local_position", VehicleLocalPosition), VehicleLocalPosition, self.on_position),
+            (topic("out/vehicle_land_detected", VehicleLandDetected), VehicleLandDetected, self.on_land),
         ):
-            self.create_subscription(msg_type, topic("out/" + name, msg_type),
-                                     callback, qos_profile_sensor_data)
+            self.create_subscription(msg_type, path, callback, qos_profile_sensor_data)
         self.create_timer(0.1, self.tick)
 
     def now_us(self):
