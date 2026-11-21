@@ -110,7 +110,7 @@ class FiducialLanding(Node):
             TrajectorySetpoint, topic("in/trajectory_setpoint", TrajectorySetpoint), 1)
         self.command_pub = self.create_publisher(
             VehicleCommand, topic("in/vehicle_command", VehicleCommand), 1)
-        self.create_subscription(VehicleStatus, topic("out/vehicle_status", VehicleStatus),
+        self.create_subscription(VehicleStatus, "/fmu/out/vehicle_status_v4",
                                  self.on_status, qos_profile_sensor_data)
         self.create_subscription(VehicleLocalPosition, topic("out/vehicle_local_position", VehicleLocalPosition),
                                  self.on_position, qos_profile_sensor_data)
