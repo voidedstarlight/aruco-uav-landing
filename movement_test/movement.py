@@ -16,6 +16,7 @@ from rclpy.qos import qos_profile_sensor_data
 
 from .basler_camera import BaslerWorker
 from .fiducial import PadDetector
+from .px4 import armed_offboard, topic
 
 
 FRAME_AGE = 0.35       # seconds, including vision processing
@@ -24,11 +25,6 @@ STATUS_AGE = 1.5       # status is slower than the local pose streams
 ALIGN_TIME = 0.5       # seconds of alignment on distinct frames
 LAND_DWELL = 0.3       # additional seconds inside the height band before handoff
 DOWN_CAMERA = [0., -1., 0., 1., 0., 0., 0., 0., 1.]
-
-
-def topic(path, msg_type):
-    version = getattr(msg_type, "MESSAGE_VERSION", 0)
-    return f"/fmu/{path}_v{version}" if version else f"/fmu/{path}"
 
 
 def body_to_ned(q):
@@ -146,8 +142,7 @@ class FiducialLanding(Node):
         self.status, self.status_stamp = msg, stamp
         if msg.arming_state != VehicleStatus.ARMING_STATE_ARMED:
             self.acquisition_complete = False
-        if (msg.arming_state != VehicleStatus.ARMING_STATE_ARMED
-                or msg.nav_state != VehicleStatus.NAVIGATION_STATE_OFFBOARD):
+        if not armed_offboard(msg):
             self.clear_guidance()
 
     def on_position(self, msg):
@@ -244,8 +239,7 @@ class FiducialLanding(Node):
             self.set_phase("Waiting for valid PX4 position and status")
             return
         frame = self.camera.latest()
-        active = (self.status.arming_state == VehicleStatus.ARMING_STATE_ARMED
-                  and self.status.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        active = armed_offboard(self.status)
         if not active and (frame is None or now - frame[0] > FRAME_AGE):
             self.set_phase("Waiting for camera")
             return

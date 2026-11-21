@@ -22,6 +22,7 @@ setup(
     license="MIT",
     entry_points={
         "console_scripts": [
+                "unaided_landing = movement_test.unaided_landing:main",
                 "px4_movement_node = " + package_name + ".movement:main",
         ],
     },
