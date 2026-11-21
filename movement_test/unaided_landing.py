@@ -22,6 +22,8 @@ DWELL = 500_000
 class UnaidedLanding(Node):
     def __init__(self):
         super().__init__("unaided_landing")
+        self.verified_connection = False
+
         desc = ParameterDescriptor(read_only=True)
         self.speed = self.declare_parameter("descent_rate_m_s", 0.30, desc).value
         self.threshold = self.declare_parameter("disarm_vz_threshold_m_s", 0.05, desc).value
@@ -59,6 +61,10 @@ class UnaidedLanding(Node):
         self.descent_start = self.low_since = self.last_request = None
 
     def on_status(self, msg):
+        if not self.verified_connection:
+            self.verified_connection = True
+            self.get_logger().info("connection verified")
+
         if self.newer(msg, self.status, STATUS_AGE):
             if (msg.failsafe or not armed_offboard(msg)
                     or not self.fresh(self.status, msg.timestamp, STATUS_AGE)):
