@@ -66,12 +66,10 @@ def measure(node, params, fps, seconds):
         cam = pylon.InstantCamera(pylon.TlFactory.GetInstance().CreateFirstDevice())
         try:
             cam.Open()
-            cam.AcquisitionFrameRateEnable.Value = True
-            cam.AcquisitionFrameRate.Value = fps
-            cam.ExposureTime.Value = pose.exposure
+            pose.configure_acquisition(cam)
             metadata.update(serial=cam.GetDeviceInfo().GetSerialNumber(), width=cam.Width.Value,
                             height=cam.Height.Value, exposure_us=cam.ExposureTime.Value,
-                            pixel_format=cam.PixelFormat.Value)
+                            pixel_format=cam.PixelFormat.Value, gain_auto=cam.GainAuto.Value)
             converter = pylon.ImageFormatConverter()
             converter.OutputPixelFormat = pylon.PixelType_BGR8packed
             cam.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)

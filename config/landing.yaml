@@ -12,6 +12,6 @@
     # Nominal mount and offset pending physical verification. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     camera_offset_body_m: [0.0, 0.0, 0.0]  # vehicle reference to optical centre
-    camera_fps: 10.0
-    exposure_us: 50000.0
+    camera_fps: 5.0
+    exposure_us: 30000.0
     max_reprojection_rms_px: 2.0

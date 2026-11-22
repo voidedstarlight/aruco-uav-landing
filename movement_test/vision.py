@@ -10,7 +10,7 @@ from pypylon import pylon
 class PadCamera:
     def __init__(self, param, fps, logger):
         self.fps = fps
-        self.exposure = param("exposure_us", 50000.0)
+        self.exposure = param("exposure_us", 30000.0)
         self.size = (param("image_width_px", 1920), param("image_height_px", 1200))
         self.K = np.array(param("camera_matrix", [0.] * 9)).reshape(3, 3)
         self.D = np.array(param("distortion_coefficients", [0.] * 5))
@@ -71,13 +71,20 @@ class PadCamera:
                 self.logger.error(f"Basler acquisition: {exc}", throttle_duration_sec=5)
                 self.stop.wait(1)
 
+    def configure_acquisition(self, cam):
+        cam.ExposureAuto.SetValue("Off")
+        cam.ExposureTime.SetValue(self.exposure)
+        cam.AcquisitionFrameRateEnable.SetValue(True)
+        cam.AcquisitionFrameRate.SetValue(self.fps)
+        cam.AutoFunctionROISelector.SetValue("ROI1")
+        cam.AutoFunctionROIUseBrightness.SetValue(True)
+        cam.GainAuto.SetValue("Continuous")
+
     def capture(self):
         cam = pylon.InstantCamera(pylon.TlFactory.GetInstance().CreateFirstDevice())
         cam.Open()
         try:
-            cam.AcquisitionFrameRateEnable.SetValue(True)
-            cam.AcquisitionFrameRate.SetValue(self.fps)
-            cam.ExposureTime.SetValue(self.exposure)
+            self.configure_acquisition(cam)
             converter = pylon.ImageFormatConverter()
             converter.OutputPixelFormat = pylon.PixelType_BGR8packed
             cam.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)

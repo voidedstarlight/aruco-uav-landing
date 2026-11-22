@@ -47,7 +47,7 @@ class LandingNode(Node):
         def param(name, default):
             return self.declare_parameter(name, default, ParameterDescriptor(read_only=True)).value
 
-        fps = param("camera_fps", 10.)
+        fps = param("camera_fps", 5.)
         if not np.isfinite(fps) or fps <= 0:
             raise ValueError("camera_fps must be positive")
         self.period = 1 / fps
