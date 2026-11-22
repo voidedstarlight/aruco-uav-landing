@@ -1,0 +1,11 @@
+[Unit]
+Description=Log Raspberry Pi 5 input supply voltage
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/pi_supply_voltage.py
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=default.target
