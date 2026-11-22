@@ -98,4 +98,5 @@ class PadCamera:
 
     def close(self):
         self.stop.set()
-        self.worker.join()
+        if self.worker.is_alive():
+            self.worker.join()

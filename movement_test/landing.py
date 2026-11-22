@@ -41,6 +41,7 @@ def pad_relative_position(translation, mount, lever, q):
 
 class LandingNode(Node):
     def __init__(self):
+        self.camera = None
         super().__init__("lms_landing")
 
         def param(name, default):
@@ -210,7 +211,8 @@ class LandingNode(Node):
             self.hold()
 
     def destroy_node(self):
-        self.camera.close()
+        if self.camera is not None:
+            self.camera.close()
         return super().destroy_node()
 
 
