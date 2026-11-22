@@ -72,6 +72,7 @@ class LandingNode(Node):
         self.resets = {}
         self.seen = {}
         self.active = self.fault = False
+        self.iteration = 0
         self.restart()
         for name, kind, callback in [
             ("/fmu/out/vehicle_status_v4", VehicleStatus, self.on_status),
@@ -167,48 +168,83 @@ class LandingNode(Node):
 
     def tick(self):
         now = monotonic()
-        if (self.status is None or now - self.status[0] > 1.5 or self.status[1].failsafe
-                or not self.velocities or now - self.velocities[-1][0] > 0.35):
+        self.iteration += 1
+        frame = None
+
+        def report(action, details=""):
+            source = "" if frame is None else f" frame_s={frame[0]:.9f} age_ms={(now-frame[0])*1000:.1f}"
+            self.get_logger().info(f"control tick={self.iteration} action={action}{source}{details}")
+
+        if self.status is None or now - self.status[0] > 1.5:
+            gate = "status_unavailable_or_stale"
+        elif self.status[1].failsafe:
+            gate = "failsafe"
+        elif not self.velocities or now - self.velocities[-1][0] > 0.35:
+            gate = "velocity_unavailable_or_stale"
+        else:
+            gate = None
+        if gate:
             if self.active:
                 self.restart()
                 self.active = False
+            report("idle", f" reason={gate}")
             return
         mode = OffboardControlMode()
         mode.timestamp = self.get_clock().now().nanoseconds // 1000
         mode.velocity = True
         self.mode.publish(mode)
         if not armed_offboard(self.status[1]):
+            report("heartbeat_only", f" arming_state={self.status[1].arming_state}"
+                   f" nav_state={self.status[1].nav_state}")
             return
         if not self.active:
             self.restart()
             self.active = True
         frame = self.camera.latest()
-        if (self.fault or self.land is None or now - self.land[0] > 2. or self.land[1]
-                or frame is None or frame[1] is None or frame[0] < self.accept_after
-                or now - frame[0] > 1.5 * self.period):
+        def hold(reason):
             self.hold()
-            return
+            report("hold", f" reason={reason} command_ned_mps={self.command}")
+
+        if self.fault:
+            return hold("model_fault")
+        if self.land is None or now - self.land[0] > 2.:
+            return hold("land_status_unavailable_or_stale")
+        if self.land[1]:
+            return hold("landed")
+        if frame is None or frame[1] is None:
+            return hold("no_valid_pose")
+        if frame[0] < self.accept_after:
+            return hold("frame_before_reset")
+        if now - frame[0] > 1.5 * self.period:
+            return hold("stale_frame")
         stamp, translation = frame
         if stamp == self.last_frame:
             self.send(self.command[:2], self.command[2])
+            report("repeat", f" command_ned_mps={self.command}")
             return
         velocity = self.paired(self.velocities, stamp)
         attitude = self.paired(self.attitudes, stamp)
         if velocity is None or attitude is None:
-            self.hold()
-            return
+            return hold("unpaired_velocity" if velocity is None else "unpaired_attitude")
         try:
             position = pad_relative_position(translation, self.mount, self.lever, attitude)
-        except ValueError:
-            self.hold()
-            return
+        except ValueError as exc:
+            return hold(str(exc))
         try:
             self.model.step(stamp, position, velocity, self.send)
             self.last_frame = stamp
+            details = (f" position_ne_m={position.tolist()} velocity_ne_mps={velocity.tolist()}"
+                       f" command_ned_mps={self.command}")
+            if self.model.pending is None:
+                report("warmup", details)
+            else:
+                prediction = self.model.pending[1] * self.model.yscale
+                report("update", details + f" predicted_delta_ne_m={prediction[:2].tolist()}"
+                       f" predicted_velocity_ne_mps={prediction[2:].tolist()}")
         except (ModelMismatch, np.linalg.LinAlgError) as exc:
             self.fault = True
             self.get_logger().error(f"LMS disabled until Offboard exit: {exc}")
-            self.hold()
+            hold("model_error")
 
     def destroy_node(self):
         if self.camera is not None:

@@ -34,23 +34,37 @@ class PadCamera:
         self.logger = logger
         self.worker = Thread(target=self.run, daemon=True)
 
-    def locate(self, image):
+    def locate(self, image, stamp=None):
         if image.shape[1::-1] != self.size:
             raise ValueError("Image dimensions differ from calibrated ROI")
         gray = self.clahe.apply(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
         corners, ids, _ = self.detector.detectMarkers(gray)
         matches = [] if ids is None else np.flatnonzero(ids.ravel() == self.marker)
+        def report(outcome, pose=""):
+            if stamp is not None:
+                decoded = [] if ids is None else ids.ravel().tolist()
+                self.logger.info(f"vision frame_s={stamp:.9f} ids={decoded} target={self.marker} "
+                                 f"matches={len(matches)} outcome={outcome}{pose}")
+
         if len(matches) != 1:
+            report("target_absent" if len(matches) == 0 else "ambiguous_target")
             return None
         pixels = corners[matches[0]].reshape(4, 2)
         ok, r, t = cv2.solvePnP(self.square, pixels, self.K, self.D,
                                 flags=cv2.SOLVEPNP_ITERATIVE)
         if not ok or not np.isfinite(np.r_[r, t]).all():
+            report("solver_failed")
             return None
         projected, _ = cv2.projectPoints(self.square, r, t, self.K, self.D)
         residual = projected.reshape(4, 2) - pixels
         depths = self.square @ cv2.Rodrigues(r)[0][2] + t[2, 0]
-        if min(depths) > 0 and np.sqrt(np.mean(np.sum(residual**2, axis=1))) <= self.rms_limit:
+        rms = np.sqrt(np.mean(np.sum(residual**2, axis=1)))
+        accepted = min(depths) > 0 and rms <= self.rms_limit
+        if stamp is not None:
+            report("accepted" if accepted else "rejected",
+                   f" t_camera_m={t.ravel().tolist()} rvec_camera_rad={r.ravel().tolist()}"
+                   f" reprojection_rms_px={rms:.4f} min_depth_m={min(depths):.4f}")
+        if accepted:
             return t.ravel()
         return None
 
@@ -92,11 +106,17 @@ class PadCamera:
                 grab = cam.RetrieveResult(250, pylon.TimeoutHandling_Return)
                 if grab is None:
                     self.store(None)
+                    self.logger.info("vision outcome=grab_timeout")
                     continue
                 try:
                     # Host-side exposure midpoint estimate; USB transfer latency remains.
                     stamp = monotonic() - self.exposure / 2e6
-                    pose = self.locate(converter.Convert(grab).GetArray()) if grab.GrabSucceeded() else None
+                    if grab.GrabSucceeded():
+                        pose = self.locate(converter.Convert(grab).GetArray(), stamp)
+                    else:
+                        pose = None
+                        self.logger.warning(f"vision frame_s={stamp:.9f} outcome=grab_failed "
+                                            f"code={grab.ErrorCode}")
                     self.store((stamp, pose))
                 finally:
                     grab.Release()
