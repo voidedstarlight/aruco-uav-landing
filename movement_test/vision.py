@@ -12,7 +12,7 @@ class BaslerCamera:
         self.fps = fps
         self.serial = param("camera_serial", "")
         self.roi_offset = param("camera_roi_offset_px", [-1, -1])
-        self.exposure = param("exposure_us", 30000.0)
+        self.exposure = param("exposure_us", 800.0)
 
     def configure_acquisition(self, cam):
         if list(self.roi_offset) != [-1, -1]:

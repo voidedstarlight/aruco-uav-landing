@@ -11,9 +11,9 @@
     marker_length_m: 0.1774
     marker_id: 8  # DICT_4X4_50
 
-    # Nominal mount and offset pending physical verification. Image top points forward.
+    # Nominal mount orientation. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-    camera_offset_body_m: [0.0, 0.0, 0.0]  # vehicle reference to optical centre
+    camera_offset_body_m: [-0.10, 0.0, 0.0]  # optical centre 10 cm aft in PX4 body coordinates
     camera_fps: 5.0
-    exposure_us: 30000.0
+    exposure_us: 800.0
     max_reprojection_rms_px: 2.0
