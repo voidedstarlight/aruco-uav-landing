@@ -56,6 +56,8 @@ def measure(node, params, fps, seconds):
     latest = None
     last_index = 0
     last_stamp = last_update = None
+    accept_after = 0.
+    faulted = False
     start = end = math.inf
     metadata = {}
 
@@ -119,15 +121,18 @@ def measure(node, params, fps, seconds):
         pass
 
     def tick():
-        nonlocal last_index, last_stamp, last_update
+        nonlocal last_index, last_stamp, last_update, accept_after, faulted
         now = monotonic()
         scoring = start <= now < end
         with lock:
             frame = latest
-        if frame is None or frame.xyz is None or now - frame.stamp > 1.5 * period:
+        if (faulted or frame is None or frame.xyz is None or frame.stamp < accept_after
+                or now - frame.stamp > 1.5 * period):
             counts["hold_ticks"] += int(scoring)
-            model.reset()
-            last_stamp = None
+            if last_stamp is not None:
+                accept_after = now
+                model.reset()
+                last_stamp = None
             return
         if frame.index == last_index:
             return
@@ -149,6 +154,7 @@ def measure(node, params, fps, seconds):
             counts["faults"] += int(scoring)
             if scoring:
                 metadata["last_fault"] = str(exc)
+            faulted = True
             model.reset()
             return
         if scoring and full:
@@ -182,8 +188,16 @@ def measure(node, params, fps, seconds):
     cpu_budget = False
     if enough:
         cpu_budget = timings["conversion_plus_pose"]["p99"] + timings["lms"]["p99"] <= 800 / fps
-    return dict(requested_hz=fps, seconds=seconds, full_update_hz=round(rate, 3),
-                passed=bool(clean and enough and cpu_budget), camera=dict(camera_counts),
+    # Immediately before the next pose becomes available, the previous
+    # exposure midpoint is one delivery interval + next-frame processing
+    # + half an exposure old. Bound this age for arbitrary polling phase.
+    margin_ms = None
+    if timings.get("delivery_interval") and timings.get("conversion_plus_pose"):
+        margin_ms = (1500 / fps - timings["delivery_interval"]["max"]
+                     - timings["conversion_plus_pose"]["max"] - pose.exposure / 2000)
+    return dict(freshness_margin_ms=None if margin_ms is None else round(margin_ms, 3),
+                requested_hz=fps, seconds=seconds, full_update_hz=round(rate, 3),
+                passed=bool(clean and enough and cpu_budget and margin_ms is not None and margin_ms > 0), camera=dict(camera_counts),
                 loop=dict(counts), timings_ms=timings, settings=metadata)
 
 
