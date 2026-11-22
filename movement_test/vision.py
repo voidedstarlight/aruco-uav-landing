@@ -24,6 +24,7 @@ class PadCamera:
                 or min(self.K[0, 0], self.K[1, 1], side, self.rms_limit, self.exposure) <= 0
                 or not np.allclose(self.K[2], [0, 0, 1]) or not 0 <= self.marker < 50):
             raise ValueError("Invalid camera intrinsics, acquisition settings or marker geometry")
+        # IPPE_SQUARE requires this marker-centered order, matching ArUco's decoded corners.
         self.square = side / 2 * np.array([[-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0]])
         params = cv2.aruco.DetectorParameters()
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
@@ -53,7 +54,7 @@ class PadCamera:
             return None
         pixels = corners[matches[0]].reshape(4, 2)
         ok, r, t = cv2.solvePnP(self.square, pixels, self.K, self.D,
-                                flags=cv2.SOLVEPNP_ITERATIVE)
+                                flags=cv2.SOLVEPNP_IPPE_SQUARE)
         if not ok or not np.isfinite(np.r_[r, t]).all():
             report("solver_failed")
             return None
