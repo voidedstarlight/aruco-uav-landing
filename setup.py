@@ -14,16 +14,15 @@ setup(
         ("share/" + package_name, ["package.xml"]),
         (os.path.join("share", package_name, "launch"),
             glob(os.path.join("launch", "*.[pxy][yma]"))),
-        (os.path.join("share", package_name, "config"), ["config/landing.yaml"]),
+        (os.path.join("share", package_name, "config"), glob("config/*.yaml")),
     ],
     install_requires=["setuptools", "pypylon"],
     zip_safe=True,
-    description="Movements test",
+    description="ArUco-relative LMS landing",
     license="MIT",
     entry_points={
         "console_scripts": [
-                "unaided_landing = movement_test.unaided_landing:main",
-                "px4_movement_node = " + package_name + ".movement:main",
+            "lms_landing = movement_test.landing:main",
         ],
     },
 )

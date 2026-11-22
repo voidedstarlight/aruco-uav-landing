@@ -1,0 +1,82 @@
+"""Normalized one-step XY response model for a stationary pad at the NED origin."""
+from collections import deque
+
+import numpy as np
+
+
+def bounded(vector, limit):
+    length = np.linalg.norm(vector)
+    return vector * (limit / length) if length > limit else vector
+
+
+class ModelMismatch(ValueError):
+    pass
+
+
+class LandingModel:
+    def __init__(self, initial, period, mu):
+        self.initial = np.array(initial, dtype=float, copy=True)
+        if self.initial.shape != (4, 17) or not np.isfinite(self.initial).all():
+            raise ValueError("Expected a finite normalized 4-by-17 initial weight matrix")
+        if np.linalg.matrix_rank(self.initial[:, 10:12]) < 2:
+            raise ValueError("Initial model needs independent X and Y command responses")
+        if not np.isfinite(period) or period <= 0 or not 0 < mu < 2:
+            raise ValueError("Expected a positive sample period and 0 < nlms_mu < 2")
+        self.period, self.mu = period, mu
+        self.xscale = np.repeat([0.5, 0.5 * period, 0.5, 1.0], [6, 4, 6, 1])
+        self.yscale = np.repeat([0.5 * period, 0.5], 2)
+        self.reset()
+
+    def reset(self):
+        self.weights = self.initial.copy()
+        self.states = deque(maxlen=2)
+        self.commands = deque(maxlen=2)
+        self.pending = None
+
+    def step(self, stamp, position, velocity, publish):
+        """Process one new camera observation. Commit history after local publication."""
+        if not np.isfinite(np.r_[stamp, position, velocity]).all():
+            raise ModelMismatch("Nonfinite observation")
+        dt = self.period
+        if self.states:
+            dt = stamp - self.states[0][0]
+            if not 0.5 * self.period <= dt <= 1.5 * self.period:
+                self.reset()
+                dt = self.period
+
+        if self.pending is not None:
+            features, prediction = self.pending
+            measured = np.r_[position - self.states[0][1], velocity]
+            error = measured / self.yscale - prediction
+            if not np.isfinite(error).all() or np.linalg.norm(error) > 2.0:
+                raise ModelMismatch("Normalized prediction residual exceeds model limit")
+            self.weights += self.mu * np.outer(error, features) / (0.001 + features @ features)
+
+        ready = len(self.states) == 2
+        command = np.zeros(2)
+        pending = None
+        if ready:
+            (_, p1, v1), (_, p2, v2) = self.states
+            last, previous = self.commands
+            features = np.r_[velocity, v1, v2, position - p1, p1 - p2,
+                             command, last, previous, 1.0] / self.xscale
+            gain = self.weights[:, 10:12] / self.xscale[10:12]
+            distance = np.linalg.norm(position)
+            speed = min(0.5, np.sqrt(0.6 * distance), distance / 1.5)
+            reference = -position * (speed / distance) if distance else np.zeros(2)
+            desired = np.r_[self.period * reference, reference] / self.yscale
+            system = gain.T @ gain + 0.05 * np.eye(2)
+            if not np.isfinite(system).all() or np.linalg.cond(system) > 1e8:
+                raise ModelMismatch("Ill-conditioned command solve")
+            rhs = gain.T @ (desired - self.weights @ features) + 0.05 * last
+            raw = np.linalg.solve(system, rhs)
+            command = last + bounded(bounded(raw, 0.5) - last, 0.5 * dt)
+            if not np.isfinite(command).all():
+                raise ModelMismatch("Nonfinite command")
+            features[10:12] = command / self.xscale[10:12]
+            pending = features, self.weights @ features
+
+        publish(command, 0.2 if ready else 0.0)
+        self.pending = pending
+        self.commands.appendleft(command)
+        self.states.appendleft((stamp, position.copy(), velocity.copy()))

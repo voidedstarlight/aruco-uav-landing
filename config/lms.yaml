@@ -1,0 +1,13 @@
+/**:
+  ros__parameters:
+    nlms_mu: 0.04
+    # Synthetic TEST prior: dp_next = dt*v_now; v_next = 0.8*v_now + 0.2*u_now.
+    # Replace with identified normalized weights before hardware flight.
+    # Four consecutive rows: delta north, delta east, velocity north, velocity east.
+    # Columns: v0(2), v1(2), v2(2), dp0(2), dp1(2), u0(2), u1(2), u2(2), bias.
+    # Scales: velocity and command = 0.5 m/s; displacement = 0.5/camera_fps m.
+    initial_weights: [
+      1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+      0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+      0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+      0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0]

@@ -3,7 +3,7 @@
 <package format="3">
   <name>movement_test</name>
   <version>0.0.0</version>
-  <description>Movement test program</description>
+  <description>ArUco-relative LMS landing</description>
   <maintainer email="sdfjndskfd@a.com">asdfkojhadsfdkajshfk</maintainer>
   <license>BSD-3</license>
   
@@ -16,6 +16,8 @@
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>
   <test_depend>ament_pep257</test_depend>
+  <test_depend>python3-yaml</test_depend>
+  <exec_depend>launch_ros</exec_depend>
   <test_depend>python3-pytest</test_depend>
 
   <export>
