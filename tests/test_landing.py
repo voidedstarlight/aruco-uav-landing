@@ -48,7 +48,7 @@ class TestLanding(unittest.TestCase):
         node.camera.latest.return_value = None
         node.tick()
         for i in range(3):
-            stamp = now + .1*(i+1)
+            stamp = now + node.period * (i + 1)
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
             node.camera.latest.return_value = stamp, np.array([0., -1., 2.])
@@ -58,7 +58,7 @@ class TestLanding(unittest.TestCase):
         self.assertTrue(np.isnan(msg.position).all())
         self.assertGreater(msg.velocity[0], 0)
         self.assertAlmostEqual(msg.velocity[2], .2)
-        with patch("movement_test.landing.monotonic", return_value=stamp+.16):
+        with patch("movement_test.landing.monotonic", return_value=stamp + 1.5 * node.period + .01):
             node.tick()
         np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, [0, 0, 0])
         node.trajectory.publish.reset_mock()
