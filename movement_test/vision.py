@@ -7,12 +7,37 @@ import numpy as np
 from pypylon import pylon
 
 
-class PadCamera:
-    def __init__(self, param, fps, logger):
+class BaslerCamera:
+    def __init__(self, param, fps):
         self.fps = fps
         self.serial = param("camera_serial", "")
         self.roi_offset = param("camera_roi_offset_px", [-1, -1])
         self.exposure = param("exposure_us", 30000.0)
+
+    def configure_acquisition(self, cam):
+        if list(self.roi_offset) != [-1, -1]:
+            offset = [cam.OffsetX.Value, cam.OffsetY.Value]
+            if offset != list(self.roi_offset):
+                raise ValueError(f"Camera ROI offset {offset} differs from calibration {self.roi_offset}")
+        cam.ExposureAuto.SetValue("Off")
+        cam.ExposureTime.SetValue(self.exposure)
+        cam.AcquisitionFrameRateEnable.SetValue(True)
+        cam.AcquisitionFrameRate.SetValue(self.fps)
+        cam.AutoFunctionROISelector.SetValue("ROI1")
+        cam.AutoFunctionROIUseBrightness.SetValue(True)
+        cam.GainAuto.SetValue("Continuous")
+
+    def configured_device(self):
+        factory = pylon.TlFactory.GetInstance()
+        device = pylon.DeviceInfo()
+        if self.serial:
+            device.SetSerialNumber(self.serial)
+        return pylon.InstantCamera(factory.CreateFirstDevice(device))
+
+
+class PadCamera(BaslerCamera):
+    def __init__(self, param, fps, logger):
+        super().__init__(param, fps)
         self.size = (param("image_width_px", 1920), param("image_height_px", 1200))
         self.K = np.array(param("camera_matrix", [0.] * 9)).reshape(3, 3)
         self.D = np.array(param("distortion_coefficients", [0.] * 5))
@@ -87,26 +112,6 @@ class PadCamera:
                 self.store(None)
                 self.logger.error(f"Basler acquisition: {exc}", throttle_duration_sec=5)
                 self.stop.wait(1)
-
-    def configure_acquisition(self, cam):
-        if list(self.roi_offset) != [-1, -1]:
-            offset = [cam.OffsetX.Value, cam.OffsetY.Value]
-            if offset != list(self.roi_offset):
-                raise ValueError(f"Camera ROI offset {offset} differs from calibration {self.roi_offset}")
-        cam.ExposureAuto.SetValue("Off")
-        cam.ExposureTime.SetValue(self.exposure)
-        cam.AcquisitionFrameRateEnable.SetValue(True)
-        cam.AcquisitionFrameRate.SetValue(self.fps)
-        cam.AutoFunctionROISelector.SetValue("ROI1")
-        cam.AutoFunctionROIUseBrightness.SetValue(True)
-        cam.GainAuto.SetValue("Continuous")
-
-    def configured_device(self):
-        factory = pylon.TlFactory.GetInstance()
-        device = pylon.DeviceInfo()
-        if self.serial:
-            device.SetSerialNumber(self.serial)
-        return pylon.InstantCamera(factory.CreateFirstDevice(device))
 
     def capture(self):
         cam = self.configured_device()
