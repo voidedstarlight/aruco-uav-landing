@@ -9,6 +9,10 @@ def bounded(vector, limit):
     return vector * (limit / length) if length > limit else vector
 
 
+DESCENT_RATE = 0.20
+DESCENT_RADIUS = 0.40
+
+
 class ModelMismatch(ValueError):
     pass
 
@@ -20,8 +24,9 @@ class LandingModel:
             raise ValueError("Expected a finite normalized 4-by-17 initial weight matrix")
         if np.linalg.matrix_rank(self.initial[:, 10:12]) < 2:
             raise ValueError("Initial model needs independent X and Y command responses")
-        if not np.isfinite(period) or period <= 0 or not 0 < mu < 2:
-            raise ValueError("Expected a positive sample period and 0 < nlms_mu < 2")
+        if not np.isfinite(period) or period <= 0 or not 0 <= mu < 2:
+            raise ValueError("Expected a positive sample period and 0 <= nlms_mu < 2")
+        self.prior_response_inverse = np.linalg.pinv(self.initial[:, 10:12])
         self.period, self.mu = period, mu
         self.xscale = np.repeat([0.5, 0.5 * period, 0.5, 1.0], [6, 4, 6, 1])
         self.yscale = np.repeat([0.5 * period, 0.5], 2)
@@ -46,7 +51,8 @@ class LandingModel:
 
         if self.pending is not None:
             features, prediction = self.pending
-            measured = np.r_[position - self.states[0][1], velocity]
+            displacement = (position - self.states[0][1]) * (self.period / dt)
+            measured = np.r_[displacement, velocity]
             error = measured / self.yscale - prediction
             if not np.isfinite(error).all() or np.linalg.norm(error) > 2.0:
                 raise ModelMismatch("Normalized prediction residual exceeds model limit")
@@ -55,12 +61,19 @@ class LandingModel:
         ready = len(self.states) == 2
         command = np.zeros(2)
         pending = None
+        down = 0.0
         if ready:
-            (_, p1, v1), (_, p2, v2) = self.states
+            (t1, p1, v1), (t2, p2, v2) = self.states
             last, previous = self.commands
-            features = np.r_[velocity, v1, v2, position - p1, p1 - p2,
+            previous_displacement = (p1 - p2) * (self.period / (t1 - t2))
+            features = np.r_[velocity, v1, v2, (position - p1) * (self.period / dt), previous_displacement,
                              command, last, previous, 1.0] / self.xscale
             gain = self.weights[:, 10:12] / self.xscale[10:12]
+            # Compare each direction to the configured prior before regularization
+            # can hide a collapsed or reversed response. Identity at startup.
+            relative = self.prior_response_inverse @ self.weights[:, 10:12]
+            if np.linalg.eigvalsh((relative + relative.T) / 2)[0] < 0.1:
+                raise ModelMismatch("Horizontal command response below 10% of prior")
             distance = np.linalg.norm(position)
             speed = min(0.5, np.sqrt(0.6 * distance), distance / 1.5)
             reference = -position * (speed / distance) if distance else np.zeros(2)
@@ -76,7 +89,10 @@ class LandingModel:
             features[10:12] = command / self.xscale[10:12]
             pending = features, self.weights @ features
 
-        publish(command, 0.2 if ready else 0.0)
+            if distance <= DESCENT_RADIUS:
+                down = DESCENT_RATE
+
+        publish(command, down)
         self.pending = pending
         self.commands.appendleft(command)
         self.states.appendleft((stamp, position.copy(), velocity.copy()))

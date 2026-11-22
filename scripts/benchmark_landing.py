@@ -63,7 +63,7 @@ def measure(node, params, fps, seconds):
 
     def acquire():
         nonlocal latest, start, end
-        cam = pylon.InstantCamera(pylon.TlFactory.GetInstance().CreateFirstDevice())
+        cam = pose.configured_device()
         try:
             cam.Open()
             pose.configure_acquisition(cam)

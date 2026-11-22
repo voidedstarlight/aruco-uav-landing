@@ -1,5 +1,6 @@
 /**:
   ros__parameters:
+    # Set mu to zero for a fixed-prior comparison. Displacements use nominal-period equivalents.
     nlms_mu: 0.04
     # Synthetic TEST prior: dp_next = dt*v_now; v_next = 0.8*v_now + 0.2*u_now.
     # Replace with identified normalized weights before hardware flight.

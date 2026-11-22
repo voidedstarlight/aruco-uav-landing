@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import rclpy
-from px4_msgs.msg import VehicleStatus
+from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
 from rclpy.parameter import Parameter
 
 from movement_test.landing import LandingNode, pad_relative_position
@@ -19,7 +19,7 @@ class TestLanding(unittest.TestCase):
         np.testing.assert_allclose(pad_relative_position([0, -1, 2], mount, [0, 0, 0], q),
                                    [0, -1], atol=1e-12)
 
-    def test_arming_offboard_loss_and_stale_vision(self):
+    def make_node(self):
         rclpy.init()
         self.addCleanup(rclpy.shutdown)
         params = [Parameter("initial_weights", value=initial_prior().ravel().tolist())]
@@ -31,6 +31,11 @@ class TestLanding(unittest.TestCase):
         self.addCleanup(node.destroy_node)
         node.mode = MagicMock()
         node.trajectory = MagicMock()
+        node.command_pub = MagicMock()
+        return node
+
+    def test_arming_offboard_loss_and_stale_vision(self):
+        node = self.make_node()
         status = VehicleStatus()
         status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
         status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
@@ -51,7 +56,7 @@ class TestLanding(unittest.TestCase):
             stamp = now + node.period * (i + 1)
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
-            node.camera.latest.return_value = stamp, np.array([0., -1., 2.])
+            node.camera.latest.return_value = stamp, np.array([0., -.4, 2.])
             with patch("movement_test.landing.monotonic", return_value=stamp):
                 node.tick()
         msg = node.trajectory.publish.call_args.args[0]
@@ -65,3 +70,85 @@ class TestLanding(unittest.TestCase):
         status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
         node.tick()
         node.trajectory.publish.assert_not_called()
+
+    def test_blind_descent_requires_prior_alignment_and_live_height(self):
+        node = self.make_node()
+        status = VehicleStatus()
+        status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
+        status.arming_state = VehicleStatus.ARMING_STATE_ARMED
+        start = monotonic()
+
+        def observe(offset, pose, z):
+            stamp = start + offset
+            node.status = stamp, status
+            node.land = stamp, False
+            node.velocities.append((stamp, np.zeros(2)))
+            node.attitudes.append((stamp, [1., 0., 0., 0.]))
+            node.local_z.append((stamp, z))
+            node.camera.latest.return_value = None if pose is None else (stamp, np.array(pose))
+            with patch("movement_test.landing.monotonic", return_value=stamp):
+                node.tick()
+            return node.command
+
+        node.range_height = .1
+        np.testing.assert_allclose(observe(0., None, -1.), [0, 0, 0])
+        node.range_height = None
+        for i in range(1, 4):
+            command = observe(.2 * i, [.1, 0., .25], -1.)
+        self.assertAlmostEqual(command[2], .2)
+        # Pad was at local z = -0.75. Updated vehicle z implies 0.15 m clearance.
+        np.testing.assert_allclose(observe(.65, None, -.90), [0, 0, .2])
+        node.range_height = .2
+        np.testing.assert_allclose(observe(.70, None, -.90), [0, 0, 0])
+        node.range_height = .1
+        np.testing.assert_allclose(observe(.75, None, -.90), [0, 0, 0])
+
+    def test_touchdown_confirmation_dwell_and_retry(self):
+        node = self.make_node()
+        start = monotonic()
+        node.active = True
+        node.descent_start = start
+        node.range_height = .1
+        status = VehicleStatus()
+        status.system_id, status.component_id = 2, 1
+        status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
+        status.arming_state = VehicleStatus.ARMING_STATE_ARMED
+        node.status = start, status
+        local = VehicleLocalPosition()
+        local.v_xy_valid = local.v_z_valid = True
+        local.dist_bottom_valid = True
+        local.dist_bottom = .1
+        node.resets[type(local)] = (0, 0, 0, 0, 0)
+
+        def sample(offset, vz=0.):
+            stamp = start + offset
+            local.vz = vz
+            with patch.object(node, "timestamp", return_value=stamp), patch(
+                    "movement_test.landing.monotonic", return_value=stamp):
+                node.on_velocity(local)
+                node.tick()
+
+        node.land = start, False
+        for t in (.1, .3, .5, .7):
+            sample(t)
+        node.command_pub.publish.assert_not_called()
+        node.land = start, True  # Cached report from before (or at) descent entry
+        sample(.75)
+        node.command_pub.publish.assert_not_called()
+        node.land = start + .8, True
+        sample(.8, .08)
+        for t in (.9, 1.1, 1.3):
+            sample(t)
+        node.command_pub.publish.assert_not_called()
+        sample(1.45)
+        cmd = node.command_pub.publish.call_args.args[0]
+        self.assertEqual((cmd.command, cmd.param1, cmd.param2),
+                         (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, 0., 0.))
+        self.assertEqual((cmd.target_system, cmd.target_component), (2, 1))
+        node.status = start + 1.5, status
+        node.land = start + 1.5, True
+        for t in (1.6, 1.8, 2., 2.2, 2.4):
+            sample(t)
+        self.assertEqual(node.command_pub.publish.call_count, 1)
+        sample(2.5)
+        self.assertEqual(node.command_pub.publish.call_count, 2)

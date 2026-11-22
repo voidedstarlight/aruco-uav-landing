@@ -5,13 +5,13 @@ from time import monotonic
 
 import numpy as np
 import rclpy
-from px4_msgs.msg import (OffboardControlMode, TrajectorySetpoint, VehicleAttitude,
+from px4_msgs.msg import (OffboardControlMode, TrajectorySetpoint, VehicleAttitude, VehicleCommand,
                           VehicleLandDetected, VehicleLocalPosition, VehicleStatus)
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
-from .model import LandingModel, ModelMismatch
+from .model import DESCENT_RATE, LandingModel, ModelMismatch
 from .vision import PadCamera
 
 
@@ -25,8 +25,8 @@ def armed_offboard(status):
             and status.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD)
 
 
-def pad_relative_position(translation, mount, lever, q):
-    """Vehicle relative to fixed pad, NED metres. q rotates FRD into NED."""
+def pad_vector_ned(translation, mount, lever, q):
+    """Vector from vehicle to fixed pad, NED metres. q rotates FRD into NED."""
     norm = np.linalg.norm(q)
     if not 0.99 <= norm <= 1.01:
         raise ValueError("Invalid attitude quaternion")
@@ -36,7 +36,11 @@ def pad_relative_position(translation, mount, lever, q):
     ned = body + 2 * np.cross(axis, np.cross(axis, body) + w * body)
     if not np.isfinite(ned).all() or ned[2] <= 0:
         raise ValueError("Pad must be below aircraft")
-    return -ned[:2]
+    return ned
+
+
+def pad_relative_position(translation, mount, lever, q):
+    return -pad_vector_ned(translation, mount, lever, q)[:2]
 
 
 class LandingNode(Node):
@@ -66,7 +70,10 @@ class LandingNode(Node):
         self.camera = PadCamera(param, fps, self.get_logger())
         self.mode = self.create_publisher(OffboardControlMode, topic("in/offboard_control_mode", OffboardControlMode), 1)
         self.trajectory = self.create_publisher(TrajectorySetpoint, topic("in/trajectory_setpoint", TrajectorySetpoint), 1)
+        self.command_pub = self.create_publisher(VehicleCommand, topic("in/vehicle_command", VehicleCommand), 1)
         self.status = self.land = None
+        self.local_z = deque(maxlen=128)
+        self.range_height = None
         self.velocities = deque(maxlen=128)
         self.attitudes = deque(maxlen=128)
         self.resets = {}
@@ -86,6 +93,9 @@ class LandingNode(Node):
 
     def restart(self):
         self.model.reset()
+        self.descent_start = self.low_since = self.last_request = None
+        self.pad_z = None
+        self.terminal = False
         self.accept_after = monotonic()
         self.last_frame = None
         self.command = [0., 0., 0.]
@@ -107,15 +117,23 @@ class LandingNode(Node):
     def on_status(self, msg):
         stamp = self.timestamp(msg, 1.5)
         if stamp is not None:
+            gap = self.status is not None and stamp - self.status[0] > 1.5
             self.status = stamp, msg
             if not armed_offboard(msg) or msg.failsafe:
-                self.active = self.fault = False
+                self.fault = False
+            if gap or not armed_offboard(msg) or msg.failsafe:
+                self.active = False
                 self.restart()
 
     def on_land(self, msg):
-        stamp = self.timestamp(msg, 2.)
+        stamp = self.timestamp(msg, 1.5)
         if stamp is not None:
+            if self.land and self.land[1] and not msg.landed:
+                self.restart()
             self.land = stamp, msg.landed
+            self.get_logger().info(f"land detector in_descend={msg.in_descend} low_throttle={msg.has_low_throttle}"
+                                   f" ground_contact={msg.ground_contact} maybe_landed={msg.maybe_landed}"
+                                   f" landed={msg.landed}")
 
     def record(self, history, msg, reset, value):
         stamp = self.timestamp(msg, 0.35)
@@ -127,18 +145,36 @@ class LandingNode(Node):
         if 0 <= lag <= 0.35 and msg.timestamp_sample:
             stamp -= lag
         key = type(msg)
-        if value is None or self.resets.get(key) != reset:
+        gap = history and stamp - history[-1][0] > 0.35
+        if value is None or self.resets.get(key) != reset or gap:
             history.clear()
             self.restart()
         self.resets[key] = reset
         if value is not None and (not history or stamp > history[-1][0]):
             history.append((stamp, value))
+            return stamp
 
     def on_velocity(self, msg):
         velocity = np.array([msg.vx, msg.vy])
         valid = msg.v_xy_valid and msg.v_z_valid and np.isfinite(np.r_[velocity, msg.vz]).all()
-        self.record(self.velocities, msg, (msg.vxy_reset_counter, msg.heading_reset_counter),
-                    velocity if valid else None)
+        resets = (msg.vxy_reset_counter, msg.vz_reset_counter, msg.heading_reset_counter,
+                  msg.z_reset_counter, msg.dist_bottom_reset_counter)
+        stamp = self.record(self.velocities, msg, resets, velocity if valid else None)
+        if stamp is None:
+            return
+        if self.local_z and self.local_z[-1][0] < self.accept_after:
+            self.local_z.clear()
+        if msg.z_valid and np.isfinite(msg.z):
+            self.local_z.append((stamp, msg.z))
+        else:
+            self.local_z.clear()
+            self.pad_z = None
+        self.range_height = (msg.dist_bottom if msg.dist_bottom_valid and
+                             np.isfinite(msg.dist_bottom) and msg.dist_bottom >= 0 else None)
+        if self.descent_start is None or stamp <= self.descent_start or abs(msg.vz) > 0.05:
+            self.low_since = None
+        elif self.low_since is None:
+            self.low_since = stamp
 
     def on_attitude(self, msg):
         q = np.asarray(msg.q, dtype=float)
@@ -146,10 +182,30 @@ class LandingNode(Node):
                     q if 0.99 <= np.linalg.norm(q) <= 1.01 else None)
 
     def paired(self, history, stamp):
-        if history:
-            t, value = min(history, key=lambda item: abs(item[0] - stamp))
-            if abs(t - stamp) <= min(0.1, self.period * 0.75):
+        limit = min(0.1, self.period * 0.75)
+        earlier = None
+        for t, value in history:
+            if t == stamp:
                 return value
+            if t < stamp:
+                earlier = (t, value)
+                continue
+            if t - stamp <= limit:
+                if earlier is None or stamp - earlier[0] > limit:
+                    return value
+                t0, v0 = earlier
+                fraction = (stamp - t0) / (t - t0)
+                if history is self.attitudes:
+                    # q and -q denote the same rotation. Blend on the short arc.
+                    value = np.asarray(value)
+                    if np.dot(v0, value) < 0:
+                        value = -value
+                    q = (1 - fraction) * np.asarray(v0) + fraction * value
+                    return q / np.linalg.norm(q)
+                return (1 - fraction) * v0 + fraction * value
+            break
+        if earlier is not None and stamp - earlier[0] <= limit:
+            return earlier[1]
         return None
 
     def send(self, xy, down):
@@ -160,9 +216,30 @@ class LandingNode(Node):
         msg.yaw = msg.yawspeed = nan
         self.trajectory.publish(msg)
         self.command = list(msg.velocity)
+        self.command_stamp_us = msg.timestamp
+
+    def request_disarm(self, now):
+        if (self.descent_start is None or self.land[0] <= self.descent_start
+                or self.low_since is None or self.velocities[-1][0] - self.low_since < 0.5):
+            return
+        if self.last_request is not None and (now - self.last_request < 1.
+                                             or self.status[0] <= self.last_request):
+            return
+        status = self.status[1]
+        cmd = VehicleCommand()
+        cmd.timestamp = self.get_clock().now().nanoseconds // 1000
+        cmd.command = VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM
+        cmd.param1 = 0.0
+        cmd.target_system = cmd.source_system = status.system_id
+        cmd.target_component = status.component_id
+        cmd.source_component = 191
+        cmd.from_external = True
+        self.command_pub.publish(cmd)
+        self.last_request = now
+        self.get_logger().info("Touchdown confirmed, requesting normal disarm")
 
     def hold(self):
-        if self.last_frame is not None:
+        if self.last_frame is not None or self.descent_start is not None:
             self.restart()
         self.send([0., 0.], 0.)
 
@@ -200,17 +277,34 @@ class LandingNode(Node):
         if not self.active:
             self.restart()
             self.active = True
-        frame = self.camera.latest()
+
         def hold(reason):
             self.hold()
             report("hold", f" reason={reason} command_ned_mps={self.command}")
 
         if self.fault:
             return hold("model_fault")
-        if self.land is None or now - self.land[0] > 2.:
+        if self.land is None or now - self.land[0] > 1.5:
             return hold("land_status_unavailable_or_stale")
         if self.land[1]:
-            return hold("landed")
+            self.send([0., 0.], 0.)
+            self.request_disarm(now)
+            dwell = 0. if self.low_since is None else self.velocities[-1][0] - self.low_since
+            report("landed", f" low_vz_dwell_s={dwell:.3f}")
+            return
+        height = self.range_height
+        height_source = "dist_bottom"
+        if height is None and self.pad_z is not None and self.local_z:
+            height = self.pad_z - self.local_z[-1][1]
+            height_source = "pad_relative_local_z"
+        if self.descent_start is not None and height is not None and 0 <= height < 0.2:
+            self.terminal = True
+            self.send([0., 0.], DESCENT_RATE)
+            report("terminal_descent", f" height_m={height:.3f} source={height_source}")
+            return
+        if self.terminal:
+            return hold("terminal_height_lost_or_above_threshold")
+        frame = self.camera.latest()
         if frame is None or frame[1] is None:
             return hold("no_valid_pose")
         if frame[0] < self.accept_after:
@@ -227,13 +321,23 @@ class LandingNode(Node):
         if velocity is None or attitude is None:
             return hold("unpaired_velocity" if velocity is None else "unpaired_attitude")
         try:
-            position = pad_relative_position(translation, self.mount, self.lever, attitude)
+            pad = pad_vector_ned(translation, self.mount, self.lever, attitude)
+            position = -pad[:2]
         except ValueError as exc:
             return hold(str(exc))
         try:
             self.model.step(stamp, position, velocity, self.send)
+            z = self.paired(self.local_z, stamp)
+            if z is not None:
+                self.pad_z = z + pad[2]
+            if self.command[2] > 0:
+                if self.descent_start is None:
+                    self.descent_start = monotonic()
+            else:
+                self.descent_start = self.low_since = self.last_request = None
             self.last_frame = stamp
             details = (f" position_ne_m={position.tolist()} velocity_ne_mps={velocity.tolist()}"
+                       f" pad_height_m={pad[2]:.4f} setpoint_us={self.command_stamp_us}"
                        f" command_ned_mps={self.command}")
             if self.model.pending is None:
                 report("warmup", details)

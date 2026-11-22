@@ -10,6 +10,8 @@ from pypylon import pylon
 class PadCamera:
     def __init__(self, param, fps, logger):
         self.fps = fps
+        self.serial = param("camera_serial", "")
+        self.roi_offset = param("camera_roi_offset_px", [-1, -1])
         self.exposure = param("exposure_us", 30000.0)
         self.size = (param("image_width_px", 1920), param("image_height_px", 1200))
         self.K = np.array(param("camera_matrix", [0.] * 9)).reshape(3, 3)
@@ -86,6 +88,10 @@ class PadCamera:
                 self.stop.wait(1)
 
     def configure_acquisition(self, cam):
+        if list(self.roi_offset) != [-1, -1]:
+            offset = [cam.OffsetX.Value, cam.OffsetY.Value]
+            if offset != list(self.roi_offset):
+                raise ValueError(f"Camera ROI offset {offset} differs from calibration {self.roi_offset}")
         cam.ExposureAuto.SetValue("Off")
         cam.ExposureTime.SetValue(self.exposure)
         cam.AcquisitionFrameRateEnable.SetValue(True)
@@ -94,8 +100,15 @@ class PadCamera:
         cam.AutoFunctionROIUseBrightness.SetValue(True)
         cam.GainAuto.SetValue("Continuous")
 
+    def configured_device(self):
+        factory = pylon.TlFactory.GetInstance()
+        device = pylon.DeviceInfo()
+        if self.serial:
+            device.SetSerialNumber(self.serial)
+        return pylon.InstantCamera(factory.CreateFirstDevice(device))
+
     def capture(self):
-        cam = pylon.InstantCamera(pylon.TlFactory.GetInstance().CreateFirstDevice())
+        cam = self.configured_device()
         cam.Open()
         try:
             self.configure_acquisition(cam)
