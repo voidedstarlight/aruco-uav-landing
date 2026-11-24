@@ -95,13 +95,15 @@ class LandingNode(Node):
         self.create_timer(min(0.05, self.period / 4), self.tick)
         self.camera.worker.start()
 
-    def restart(self):
+    def restart(self, accept_after=None):
         self.model.reset()
         self.descent_start = self.low_since = self.last_request = None
         self.pad_z = None
         self.terminal = False
-        self.accept_after = monotonic()
+        self.accept_after = monotonic() if accept_after is None else accept_after
         self.last_frame = None
+        self.last_sequence = None
+        self.frame_hold = False
         self.command = [0., 0., 0.]
 
     def timestamp(self, message, max_age):
@@ -291,11 +293,15 @@ class LandingNode(Node):
             self.active = True
             timing.mark("activate")
 
-        def hold(reason):
-            if self.last_frame is not None or self.descent_start is not None:
+        def hold(reason, *, preserve_model=False):
+            if not preserve_model and (self.last_frame is not None or self.descent_start is not None):
                 self.restart()
                 timing.mark("reset")
             publish([0., 0.], 0.)
+            if preserve_model and not self.frame_hold:
+                self.model.record_hold()
+                self.frame_hold = True
+                self.descent_start = self.low_since = self.last_request = None
             report("hold", f" reason={reason} command_ned_mps={self.command}")
 
         if self.fault:
@@ -325,17 +331,27 @@ class LandingNode(Node):
             return
         if self.terminal:
             return hold("terminal_height_lost_or_above_threshold")
-        frame = self.camera.latest()
+        sequence, frame = self.camera.latest_with_sequence()
         timing.mark("camera_read")
+        elapsed_frames = 0 if self.last_sequence is None else sequence - self.last_sequence
+
+        def hold_for_frame(reason):
+            # Polling the same frame at 20 Hz does not consume more camera frames.
+            # If the camera stops delivering, expire the second missing result
+            # one acquisition period after the first freshness deadline.
+            preserve = (self.last_frame is not None and elapsed_frames <= 1
+                        and now - self.last_frame <= self.max_frame_age + self.period)
+            return hold(reason, preserve_model=preserve)
+
         if frame is None or frame[1] is None:
             timing.mark("frame_check")
-            return hold("no_valid_pose")
+            return hold_for_frame("no_valid_pose")
         if frame[0] < self.accept_after:
             timing.mark("frame_check")
             return hold("frame_before_reset")
         if now - frame[0] > self.max_frame_age:
             timing.mark("frame_check")
-            return hold("stale_frame")
+            return hold_for_frame("stale_frame")
         stamp, translation = frame
         timing.mark("frame_check")
         if stamp == self.last_frame:
@@ -347,16 +363,21 @@ class LandingNode(Node):
         attitude = self.paired(self.attitudes, stamp)
         timing.mark("pair_attitude")
         if velocity is None or attitude is None:
-            return hold("unpaired_velocity" if velocity is None else "unpaired_attitude")
+            return hold_for_frame("unpaired_velocity" if velocity is None else "unpaired_attitude")
         try:
             pad = pad_vector_ned(translation, self.mount, self.lever, attitude)
             position = -pad[:2]
         except ValueError as exc:
             timing.mark("pad_transform")
-            return hold(str(exc))
+            return hold_for_frame(str(exc))
         timing.mark("pad_transform")
         try:
-            self.model.step(stamp, position, velocity, model_publish)
+            if elapsed_frames > 2:
+                # Two or more observations passed between control reads. This
+                # fresh frame can be the first sample of the new warmup.
+                self.restart(accept_after=stamp)
+                timing.mark("reset")
+            self.model.step(stamp, position, velocity, model_publish, skipped_frame=elapsed_frames == 2)
             timing.mark("model_commit")
             z = self.paired(self.local_z, stamp)
             timing.mark("pair_height")
@@ -368,6 +389,8 @@ class LandingNode(Node):
             else:
                 self.descent_start = self.low_since = self.last_request = None
             self.last_frame = stamp
+            self.last_sequence = sequence
+            self.frame_hold = False
             timing.mark("state_update")
             details = (f" position_ne_m={position.tolist()} velocity_ne_mps={velocity.tolist()}"
                        f" pad_height_m={pad[2]:.4f} setpoint_us={self.command_stamp_us}"

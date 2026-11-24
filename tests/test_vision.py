@@ -20,6 +20,7 @@ class TestSquarePose(TestCase):
         cam, converter = MagicMock(), MagicMock()
         grab = cam.RetrieveResult.return_value
         grab.GrabSucceeded.return_value = True
+        grab.GetNumberOfSkippedImages.return_value = 0
         image = np.full((480, 640, 3), 255, np.uint8)
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         marker = cv2.aruco.generateImageMarker(dictionary, 8, 160)
@@ -28,6 +29,7 @@ class TestSquarePose(TestCase):
         camera.capture_frame(cam, converter)
         stamp, pose = camera.latest()
         self.assertIsNotNone(pose)
+        self.assertEqual(camera.latest_with_sequence()[0], 1)
         timing = camera.logger.info.call_args.args[0]
         self.assertIn(f"camera_timing frame_s={stamp:.9f}", timing)
         for field in ("grab_wait", "convert", "grayscale", "clahe", "detect", "select_target",
@@ -35,13 +37,16 @@ class TestSquarePose(TestCase):
             self.assertIn(f" {field}_ms=", timing)
 
         image.fill(255)
+        grab.GetNumberOfSkippedImages.return_value = 2
         camera.capture_frame(cam, converter)
+        self.assertEqual(camera.latest_with_sequence()[0], 4)
         self.assertIsNone(camera.latest()[1])
         timing = camera.logger.info.call_args.args[0]
         self.assertIn(" detect_ms=", timing)
         self.assertNotIn(" ippe_ms=", timing)
 
         grab.GrabSucceeded.return_value = False
+        grab.GetNumberOfSkippedImages.return_value = 0
         camera.capture_frame(cam, converter)
         self.assertIsNone(camera.latest()[1])
         self.assertNotIn(" convert_ms=", camera.logger.info.call_args.args[0])
@@ -50,6 +55,7 @@ class TestSquarePose(TestCase):
         cam.RetrieveResult.return_value = None
         camera.capture_frame(cam, converter)
         self.assertIsNone(camera.latest())
+        self.assertEqual(camera.latest_with_sequence()[0], 6)
         timing = camera.logger.info.call_args.args[0]
         self.assertIn(" grab_wait_ms=", timing)
         self.assertNotIn(" frame_s=", timing)
@@ -68,3 +74,11 @@ class TestSquarePose(TestCase):
             pose = camera.locate(np.zeros((480, 640, 3), dtype=np.uint8))
         self.assertEqual(solve.call_args.kwargs["flags"], cv2.SOLVEPNP_IPPE_SQUARE)
         np.testing.assert_allclose(pose, translation, atol=1e-5, rtol=0)
+
+        # Impose known corner residuals on the projection used for validation.
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        projected = camera.detector.detectMarkers.return_value[0][0].reshape(4, 1, 2).astype(float)
+        for error in (3.535, 4.0, 4.01):
+            with self.subTest(error=error), patch.object(
+                    cv2, "projectPoints", return_value=(projected + [error, 0.], None)):
+                self.assertEqual(camera.locate(image) is not None, error <= 4.0)

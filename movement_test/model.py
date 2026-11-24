@@ -38,16 +38,28 @@ class LandingModel:
         self.commands = deque(maxlen=2)
         self.pending = None
 
-    def step(self, stamp, position, velocity, publish):
+    def record_hold(self):
+        """A zero setpoint interrupted the pending one-step prediction."""
+        self.pending = None
+        self.commands.appendleft(np.zeros(2))
+
+    def step(self, stamp, position, velocity, publish, *, skipped_frame=False):
         """Process one new camera observation. Commit history after local publication."""
         if not np.isfinite(np.r_[stamp, position, velocity]).all():
             raise ModelMismatch("Nonfinite observation")
         dt = self.period
         if self.states:
             dt = stamp - self.states[0][0]
-            if not 0.5 * self.period <= dt <= 1.5 * self.period:
+            if not 0.5 * self.period <= dt <= 2.5 * self.period:
                 self.reset()
                 dt = self.period
+            elif skipped_frame or dt > 1.5 * self.period:
+                # Keep learned weights and real observations, but a two-frame
+                # displacement is not feedback for a one-frame prediction.
+                if self.pending is not None:
+                    # No hold was published; the last setpoint stayed in effect.
+                    self.commands.appendleft(self.commands[0])
+                self.pending = None
 
         if self.pending is not None:
             features, prediction = self.pending

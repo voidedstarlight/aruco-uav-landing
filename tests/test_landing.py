@@ -50,13 +50,13 @@ class TestLanding(unittest.TestCase):
         self.assertTrue(node.mode.publish.call_args.args[0].velocity)
         status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
         node.land = now, False
-        node.camera.latest.return_value = None
+        node.camera.latest_with_sequence.return_value = (0, None)
         node.tick()
         for i in range(3):
             stamp = now + node.period * (i + 1)
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
-            node.camera.latest.return_value = stamp, np.array([0., -.4, 2.])
+            node.camera.latest_with_sequence.return_value = i + 1, (stamp, np.array([0., -.4, 2.]))
             with patch("movement_test.landing.monotonic", return_value=stamp):
                 node.tick()
         msg = node.trajectory.publish.call_args.args[0]
@@ -70,11 +70,68 @@ class TestLanding(unittest.TestCase):
         with patch("movement_test.landing.monotonic", return_value=stamp + .331):
             node.tick()
         np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, [0, 0, 0])
+        self.assertEqual(node.last_frame, stamp)
+        node.velocities.append((stamp + .53, np.zeros(2)))
+        with patch("movement_test.landing.monotonic", return_value=stamp + .531):
+            node.tick()
         self.assertIsNone(node.last_frame)
         node.trajectory.publish.reset_mock()
         status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
         node.tick()
         node.trajectory.publish.assert_not_called()
+
+    def test_resume_after_one_miss_and_warm_up_after_two(self):
+        node = self.make_node()
+        status = VehicleStatus()
+        status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
+        status.arming_state = VehicleStatus.ARMING_STATE_ARMED
+        start = monotonic()
+        position = np.array([0., -.2, 1.])
+
+        def tick(sequence, pose, poll_delay=0.):
+            stamp = start + sequence * node.period
+            now = stamp + poll_delay
+            node.status = now, status
+            node.land = now, False
+            node.velocities.append((stamp, np.zeros(2)))
+            node.attitudes.append((stamp, [1., 0., 0., 0.]))
+            node.camera.latest_with_sequence.return_value = sequence, (stamp, pose)
+            with patch("movement_test.landing.monotonic", return_value=now):
+                node.tick()
+            return node.command
+
+        for sequence in range(1, 5):
+            tick(sequence, position)
+        self.assertAlmostEqual(node.command[2], .2)
+        weights = node.model.weights.copy()
+        self.assertFalse(np.array_equal(weights, node.model.initial))
+
+        for delay in (0., .05, .10, .15):
+            np.testing.assert_array_equal(tick(5, None, delay), [0., 0., 0.])
+        self.assertIsNone(node.descent_start)
+        self.assertAlmostEqual(tick(6, position)[2], .2)
+        np.testing.assert_array_equal(node.model.weights, weights)
+        features, _ = node.model.pending
+        np.testing.assert_array_equal(features[12:14], [0., 0.])  # Previous applied command was hold.
+
+        # A single skipped capture between polls also preserves the model.
+        self.assertAlmostEqual(tick(8, position)[2], .2)
+        np.testing.assert_array_equal(node.model.weights, weights)
+        # A valid recovery pose outside the radius permits lateral guidance only.
+        tick(9, None)
+        self.assertEqual(tick(10, np.array([0., -.5, 1.]))[2], 0.)
+        self.assertIsNotNone(node.model.pending)
+
+        tick(11, None)
+        tick(12, None)
+        np.testing.assert_array_equal(node.model.weights, node.model.initial)
+        self.assertIsNone(node.last_frame)
+        self.assertEqual([tick(i, position)[2] for i in (13, 14, 15)], [0., 0., .2])
+        # When two results were missed between polls, consume the fresh frame
+        # immediately as the first warmup sample, including on subsequent polls.
+        self.assertEqual(tick(18, position)[2], 0.)
+        self.assertEqual(tick(18, position, .05)[2], 0.)
+        self.assertEqual([tick(i, position)[2] for i in (19, 20)], [0., .2])
 
     def test_blind_descent_requires_prior_alignment_and_live_height(self):
         node = self.make_node()
@@ -90,7 +147,8 @@ class TestLanding(unittest.TestCase):
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
             node.local_z.append((stamp, z))
-            node.camera.latest.return_value = None if pose is None else (stamp, np.array(pose))
+            frame = None if pose is None else (stamp, np.array(pose))
+            node.camera.latest_with_sequence.return_value = node.iteration + 1, frame
             with patch("movement_test.landing.monotonic", return_value=stamp):
                 node.tick()
             return node.command

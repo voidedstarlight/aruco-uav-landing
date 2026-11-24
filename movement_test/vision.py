@@ -44,7 +44,7 @@ class PadCamera(BaslerCamera):
         self.D = np.array(param("distortion_coefficients", [0.] * 5))
         side = param("marker_length_m", 0.0)
         self.marker = param("marker_id", 8)
-        self.rms_limit = param("max_reprojection_rms_px", 2.0)
+        self.rms_limit = param("max_reprojection_rms_px", 4.0)
         if (not np.isfinite(np.r_[self.K.ravel(), self.D, side, self.rms_limit,
                                   self.exposure]).all() or min(self.size) <= 0
                 or min(self.K[0, 0], self.K[1, 1], side, self.rms_limit, self.exposure) <= 0
@@ -59,6 +59,7 @@ class PadCamera(BaslerCamera):
         self.clahe = cv2.createCLAHE(2.0, (8, 8))
         self.lock = Lock()
         self.observation = None
+        self.sequence = 0
         self.stop = Event()
         self.logger = logger
         self.worker = Thread(target=self.run, daemon=True)
@@ -108,13 +109,17 @@ class PadCamera(BaslerCamera):
             return t.ravel()
         return None
 
-    def store(self, observation):
+    def store(self, observation, skipped=0):
         with self.lock:
+            self.sequence += 1 + skipped
             self.observation = observation
 
     def latest(self):
+        return self.latest_with_sequence()[1]
+
+    def latest_with_sequence(self):
         with self.lock:
-            return self.observation
+            return self.sequence, self.observation
 
     def run(self):
         while not self.stop.is_set():
@@ -161,7 +166,7 @@ class PadCamera(BaslerCamera):
                 pose = None
                 self.logger.warning(f"vision frame_s={stamp:.9f} outcome=grab_failed code={grab.ErrorCode}")
                 timing.mark("vision_report")
-            self.store((stamp, pose))
+            self.store((stamp, pose), grab.GetNumberOfSkippedImages())
             stored = timing.mark("store")
         except Exception:
             timing.mark("failed_stage")
