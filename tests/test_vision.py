@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
 
-from movement_test.vision import PadCamera
+from aruco_uav_landing.vision import PadCamera
 
 
 class TestSquarePose(TestCase):

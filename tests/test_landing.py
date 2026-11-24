@@ -7,7 +7,7 @@ import rclpy
 from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
 from rclpy.parameter import Parameter
 
-from movement_test.landing import LandingNode, pad_relative_position
+from aruco_uav_landing.landing import LandingNode, pad_relative_position
 from tests.test_model import initial_prior
 
 
@@ -26,7 +26,7 @@ class TestLanding(unittest.TestCase):
         original = rclpy.node.Node.__init__
         def node_init(node, name):
             original(node, name, parameter_overrides=params)
-        with patch.object(rclpy.node.Node, "__init__", node_init), patch("movement_test.landing.PadCamera"):
+        with patch.object(rclpy.node.Node, "__init__", node_init), patch("aruco_uav_landing.landing.PadCamera"):
             node = LandingNode()
         self.addCleanup(node.destroy_node)
         node.mode = MagicMock()
@@ -57,22 +57,22 @@ class TestLanding(unittest.TestCase):
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
             node.camera.latest_with_sequence.return_value = i + 1, (stamp, np.array([0., -.4, 2.]))
-            with patch("movement_test.landing.monotonic", return_value=stamp):
+            with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
                 node.tick()
         msg = node.trajectory.publish.call_args.args[0]
         self.assertTrue(np.isnan(msg.position).all())
         self.assertGreater(msg.velocity[0], 0)
         self.assertAlmostEqual(msg.velocity[2], .2)
-        with patch("movement_test.landing.monotonic", return_value=stamp + .309):
+        with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .309):
             node.tick()
         np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, msg.velocity)
         self.assertEqual(node.last_frame, stamp)
-        with patch("movement_test.landing.monotonic", return_value=stamp + .331):
+        with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .331):
             node.tick()
         np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, [0, 0, 0])
         self.assertEqual(node.last_frame, stamp)
         node.velocities.append((stamp + .53, np.zeros(2)))
-        with patch("movement_test.landing.monotonic", return_value=stamp + .531):
+        with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .531):
             node.tick()
         self.assertIsNone(node.last_frame)
         node.trajectory.publish.reset_mock()
@@ -96,7 +96,7 @@ class TestLanding(unittest.TestCase):
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
             node.camera.latest_with_sequence.return_value = sequence, (stamp, pose)
-            with patch("movement_test.landing.monotonic", return_value=now):
+            with patch("aruco_uav_landing.landing.monotonic", return_value=now):
                 node.tick()
             return node.command
 
@@ -149,7 +149,7 @@ class TestLanding(unittest.TestCase):
             node.local_z.append((stamp, z))
             frame = None if pose is None else (stamp, np.array(pose))
             node.camera.latest_with_sequence.return_value = node.iteration + 1, frame
-            with patch("movement_test.landing.monotonic", return_value=stamp):
+            with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
                 node.tick()
             return node.command
 
@@ -187,7 +187,7 @@ class TestLanding(unittest.TestCase):
             stamp = start + offset
             local.vz = vz
             with patch.object(node, "timestamp", return_value=stamp), patch(
-                    "movement_test.landing.monotonic", return_value=stamp):
+                    "aruco_uav_landing.landing.monotonic", return_value=stamp):
                 node.on_velocity(local)
                 node.tick()
 

@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 import os
 from glob import glob
 
-package_name = "movement_test"
+package_name = "aruco_uav_landing"
 
 setup(
     name=package_name,
@@ -18,11 +18,11 @@ setup(
     ],
     install_requires=["setuptools", "pypylon"],
     zip_safe=True,
-    description="ArUco-relative LMS landing",
+    description="Autonomous UAV landing with ArUco",
     license="MIT",
     entry_points={
         "console_scripts": [
-            "lms_landing = movement_test.landing:main",
+            f"lms_landing = {package_name}.landing:main",
         ],
     },
 )

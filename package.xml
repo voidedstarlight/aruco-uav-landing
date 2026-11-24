@@ -1,11 +1,11 @@
 <?xml version="1.0"?>
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
-  <name>movement_test</name>
+  <name>aruco_uav_landing</name>
   <version>0.0.0</version>
-  <description>ArUco-relative LMS landing</description>
-  <maintainer email="sdfjndskfd@a.com">asdfkojhadsfdkajshfk</maintainer>
-  <license>BSD-3</license>
+  <description>Autonomous UAV landing with ArUco</description>
+  <maintainer email="haii@voided.systems">voidedstarlight</maintainer>
+  <license>MIT</license>
   
   <depend>px4_msgs</depend>
   <exec_depend>rclpy</exec_depend>

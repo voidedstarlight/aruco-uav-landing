@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 import yaml
 
-from movement_test.model import LandingModel, ModelMismatch
+from aruco_uav_landing.model import LandingModel, ModelMismatch
 
 
 def initial_prior():

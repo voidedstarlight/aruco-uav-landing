@@ -21,9 +21,9 @@ import rclpy
 from rclpy.node import Node
 import yaml
 
-from movement_test.landing import pad_relative_position
-from movement_test.model import LandingModel
-from movement_test.vision import PadCamera
+from aruco_uav_landing.landing import pad_relative_position
+from aruco_uav_landing.model import LandingModel
+from aruco_uav_landing.vision import PadCamera
 
 
 @dataclass
