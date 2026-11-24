@@ -1,4 +1,4 @@
-"""Save full-resolution rejected camera frames for comparison with the vision log."""
+"""Save full-resolution camera frames for comparison with the vision log."""
 from pathlib import Path
 from queue import Full, Queue
 from threading import Thread
@@ -15,7 +15,7 @@ def save_image(image, path):
         raise OSError(f"Could not write {path}")
 
 
-class RejectedFrameWriter:
+class DebugFrameWriter:
     """One camera producer and one disk writer. Drain queued frames on shutdown."""
 
     def __init__(self, directory, logger):
@@ -24,13 +24,13 @@ class RejectedFrameWriter:
         self.queue = Queue(maxsize=4)
         self.worker = Thread(target=self._write, daemon=True)
 
-    def submit(self, image, stamp, outcome):
+    def submit(self, image, stamp, outcome, *, wait=False):
         path = self.directory / f"{stamp:.9f}_{outcome}.png"
         if not self.worker.is_alive():
             self.worker.start()
         try:
             # The camera can reuse its conversion buffer on the next grab.
-            self.queue.put_nowait((image.copy(), path))
+            self.queue.put((image.copy(), path), block=wait)
         except Full:
             self.logger.warning(f"Debug image queue full, skipped {path}")
 

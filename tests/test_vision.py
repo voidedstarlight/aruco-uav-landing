@@ -100,6 +100,34 @@ class TestSquarePose(TestCase):
         self.assertIn(" grab_wait_ms=", timing)
         self.assertNotIn(" frame_s=", timing)
 
+    def test_low_frames_include_first_close_pose_and_subsequent_blank_images(self):
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        image = np.full((480, 640, 3), 255, np.uint8)
+        image[60:420, 140:500] = cv2.aruco.generateImageMarker(dictionary, 8, 360)[:, :, None]
+        cam, converter = MagicMock(), MagicMock()
+        cam.RetrieveResult.return_value.GetNumberOfSkippedImages.return_value = 0
+        converter.Convert.return_value.GetArray.return_value = image
+        with TemporaryDirectory() as tmp:
+            camera = self.make_camera(low_frame_dir=tmp)
+            try:
+                camera.capture_frame(cam, converter)
+                self.assertLess(camera.visual_height, .4)
+                image.fill(255)
+                camera.capture_frame(cam, converter)
+                self.assertIsNone(camera.latest()[1])
+                camera.range_sample = (camera.latest()[0], .4)
+                camera.capture_frame(cam, converter)
+                camera.range_sample = (camera.latest()[0], .39)
+                camera.visual_height = None
+                camera.capture_frame(cam, converter)
+            finally:
+                camera.close()
+            saved = sorted(Path(tmp).rglob("*_low_height.png"))
+            self.assertEqual(len(saved), 3)
+            self.assertEqual(cv2.imread(str(saved[0])).min(), 0)
+            for path in saved[1:]:
+                np.testing.assert_array_equal(cv2.imread(str(path)), image)
+
     def test_tilted_marker_translation(self):
         camera = self.make_camera()
         # Project the four decoded corners independently of the solver's model.

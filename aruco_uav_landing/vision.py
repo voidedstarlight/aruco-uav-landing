@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 from pypylon import pylon
 
-from .debug import RejectedFrameWriter
+from .debug import DebugFrameWriter
 from .timing import StageTimings
 
 
@@ -39,7 +39,10 @@ class PadCamera:
         self.sequence = 0
         self.stop = Event()
         self.logger = logger
-        self.rejected_frames = RejectedFrameWriter(param("rejected_frame_dir", "~/debug_frames/rejected"), logger)
+        self.rejected_frames = DebugFrameWriter(param("rejected_frame_dir", "~/debug_frames/rejected"), logger)
+        self.low_frames = DebugFrameWriter(param("low_frame_dir", "~/debug_frames/low_height"), logger)
+        self.range_sample = None
+        self.visual_height = None
         self.worker = Thread(target=self.run, daemon=True)
 
     def configure_acquisition(self, cam):
@@ -104,7 +107,8 @@ class PadCamera:
             return None
         try:
             projected, _ = cv2.projectPoints(self.square, r, t, self.K, self.D)
-            depths = self.square @ cv2.Rodrigues(r)[0][2] + t[2, 0]
+            rotation = cv2.Rodrigues(r)[0]
+            depths = self.square @ rotation[2] + t[2, 0]
         except cv2.error as exc:
             timing.mark("validate")
             report("validation_failed", f" error={exc}")
@@ -118,6 +122,8 @@ class PadCamera:
                    f" t_camera_m={t.ravel().tolist()} rvec_camera_rad={r.ravel().tolist()}"
                    f" reprojection_rms_px={rms:.4f} min_depth_m={min(depths):.4f}")
         if accepted:
+            # Perpendicular distance from the optical centre to the pad plane.
+            self.visual_height = abs(float(rotation[:, 2] @ t.ravel()))
             return t.ravel()
         return None
 
@@ -157,7 +163,7 @@ class PadCamera:
 
     def capture_frame(self, cam, converter):
         timing = StageTimings()
-        grab = None
+        grab = image = None
         stamp = stored = None
         try:
             grab = cam.RetrieveResult(250, pylon.TimeoutHandling_Return)
@@ -170,6 +176,7 @@ class PadCamera:
                 return
             # Host-side exposure midpoint estimate; USB transfer latency remains.
             stamp = retrieved - self.exposure / 2e6
+            range_sample = self.range_sample
             if grab.GrabSucceeded():
                 image = converter.Convert(grab).GetArray()
                 timing.mark("convert")
@@ -187,6 +194,13 @@ class PadCamera:
             if grab is not None:
                 grab.Release()
                 timing.mark("release")
+            if image is not None:
+                height = self.visual_height
+                if range_sample is not None and abs(stamp - range_sample[0]) <= 0.35:
+                    height = range_sample[1]
+                if height is not None and height < 0.40:
+                    self.low_frames.submit(image, stamp, "low_height", wait=True)
+                    timing.mark("low_frame_enqueue")
             timing.mark("finish")
             source = "" if stamp is None else f" frame_s={stamp:.9f}"
             ready = "" if stored is None else (
@@ -198,3 +212,4 @@ class PadCamera:
         if self.worker.is_alive():
             self.worker.join()
         self.rejected_frames.close()
+        self.low_frames.close()
