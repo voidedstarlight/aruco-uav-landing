@@ -1,3 +1,6 @@
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -8,12 +11,49 @@ from movement_test.vision import PadCamera
 
 
 class TestSquarePose(TestCase):
-    def make_camera(self):
+    def make_camera(self, **overrides):
         params = {
             "image_width_px": 640, "image_height_px": 480, "marker_length_m": .2,
             "camera_matrix": [600., 0., 320., 0., 600., 240., 0., 0., 1.],
         }
+        params.update(overrides)
         return PadCamera(params.get, 5., MagicMock())
+
+    def test_rejection_images_match_logged_frame_and_original_pixels(self):
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        cases = [
+            ([], None, None),
+            ([8], None, None),
+            ([7], None, "target_absent"),
+            ([8, 8], None, "ambiguous_target"),
+            ([8], patch.object(cv2, "solvePnP", return_value=(False, None, None)), "solver_failed"),
+            ([8], patch.object(cv2, "solvePnP", side_effect=cv2.error("solver")), "solver_failed"),
+            ([8], patch.object(cv2, "projectPoints", side_effect=cv2.error("projection")), "validation_failed"),
+            ([8], patch.object(cv2, "projectPoints", return_value=(np.zeros((4, 1, 2)), None)), "rejected"),
+        ]
+        for ids, operation, expected in cases:
+            with self.subTest(ids=ids, expected=expected), TemporaryDirectory() as tmp:
+                camera = self.make_camera(rejected_frame_dir=tmp)
+                image = np.full((480, 640, 3), 255, np.uint8)
+                for i, marker_id in enumerate(ids):
+                    x = 80 + 250 * i
+                    marker = cv2.aruco.generateImageMarker(dictionary, marker_id, 160)
+                    image[160:320, x:x + 160] = marker[:, :, None]
+                original = image.copy()
+                try:
+                    with operation or nullcontext():
+                        pose = camera.locate(image, 12.25)
+                    self.assertEqual(pose is not None, ids == [8] and expected is None)
+                    image.fill(0)  # Simulate reuse of the camera buffer.
+                finally:
+                    camera.close()
+                files = list(Path(tmp).rglob("*.png"))
+                if expected is None:
+                    self.assertFalse(files)
+                else:
+                    saved, = files
+                    self.assertEqual(saved.name, f"12.250000000_{expected}.png")
+                    np.testing.assert_array_equal(cv2.imread(str(saved)), original)
 
     def test_capture_timing_matches_stored_frame_and_executed_stages(self):
         camera = self.make_camera()

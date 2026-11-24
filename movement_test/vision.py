@@ -5,40 +5,17 @@ import cv2
 import numpy as np
 from pypylon import pylon
 
+from .debug import RejectedFrameWriter
 from .timing import StageTimings
 
 
-class BaslerCamera:
-    def __init__(self, param, fps):
+class PadCamera:
+    def __init__(self, param, fps, logger):
         self.fps = fps
         self.serial = param("camera_serial", "")
         self.roi_offset = param("camera_roi_offset_px", [-1, -1])
         self.exposure = param("exposure_us", 800.0)
 
-    def configure_acquisition(self, cam):
-        if list(self.roi_offset) != [-1, -1]:
-            offset = [cam.OffsetX.Value, cam.OffsetY.Value]
-            if offset != list(self.roi_offset):
-                raise ValueError(f"Camera ROI offset {offset} differs from calibration {self.roi_offset}")
-        cam.ExposureAuto.SetValue("Off")
-        cam.ExposureTime.SetValue(self.exposure)
-        cam.AcquisitionFrameRateEnable.SetValue(True)
-        cam.AcquisitionFrameRate.SetValue(self.fps)
-        cam.AutoFunctionROISelector.SetValue("ROI1")
-        cam.AutoFunctionROIUseBrightness.SetValue(True)
-        cam.GainAuto.SetValue("Continuous")
-
-    def configured_device(self):
-        factory = pylon.TlFactory.GetInstance()
-        device = pylon.DeviceInfo()
-        if self.serial:
-            device.SetSerialNumber(self.serial)
-        return pylon.InstantCamera(factory.CreateFirstDevice(device))
-
-
-class PadCamera(BaslerCamera):
-    def __init__(self, param, fps, logger):
-        super().__init__(param, fps)
         self.size = (param("image_width_px", 1920), param("image_height_px", 1200))
         self.K = np.array(param("camera_matrix", [0.] * 9)).reshape(3, 3)
         self.D = np.array(param("distortion_coefficients", [0.] * 5))
@@ -62,7 +39,28 @@ class PadCamera(BaslerCamera):
         self.sequence = 0
         self.stop = Event()
         self.logger = logger
+        self.rejected_frames = RejectedFrameWriter(param("rejected_frame_dir", "~/debug_frames/rejected"), logger)
         self.worker = Thread(target=self.run, daemon=True)
+
+    def configure_acquisition(self, cam):
+        if list(self.roi_offset) != [-1, -1]:
+            offset = [cam.OffsetX.Value, cam.OffsetY.Value]
+            if offset != list(self.roi_offset):
+                raise ValueError(f"Camera ROI offset {offset} differs from calibration {self.roi_offset}")
+        cam.ExposureAuto.SetValue("Off")
+        cam.ExposureTime.SetValue(self.exposure)
+        cam.AcquisitionFrameRateEnable.SetValue(True)
+        cam.AcquisitionFrameRate.SetValue(self.fps)
+        cam.AutoFunctionROISelector.SetValue("ROI1")
+        cam.AutoFunctionROIUseBrightness.SetValue(True)
+        cam.GainAuto.SetValue("Continuous")
+
+    def configured_device(self):
+        factory = pylon.TlFactory.GetInstance()
+        device = pylon.DeviceInfo()
+        if self.serial:
+            device.SetSerialNumber(self.serial)
+        return pylon.InstantCamera(factory.CreateFirstDevice(device))
 
     def locate(self, image, stamp=None, timing=None):
         if timing is None:
@@ -77,27 +75,41 @@ class PadCamera(BaslerCamera):
         timing.mark("detect")
         matches = [] if ids is None else np.flatnonzero(ids.ravel() == self.marker)
         timing.mark("select_target")
+
         def report(outcome, pose=""):
             if stamp is not None:
                 decoded = [] if ids is None else ids.ravel().tolist()
                 self.logger.info(f"vision frame_s={stamp:.9f} ids={decoded} target={self.marker} "
                                  f"matches={len(matches)} outcome={outcome}{pose}")
                 timing.mark("vision_report")
+                if decoded and outcome != "accepted":
+                    self.rejected_frames.submit(image, stamp, outcome)
+                    timing.mark("debug_enqueue")
 
         if len(matches) != 1:
             report("target_absent" if len(matches) == 0 else "ambiguous_target")
             return None
         pixels = corners[matches[0]].reshape(4, 2)
-        ok, r, t = cv2.solvePnP(self.square, pixels, self.K, self.D,
-                                flags=cv2.SOLVEPNP_IPPE_SQUARE)
+        try:
+            ok, r, t = cv2.solvePnP(self.square, pixels, self.K, self.D,
+                                    flags=cv2.SOLVEPNP_IPPE_SQUARE)
+        except cv2.error as exc:
+            timing.mark("ippe")
+            report("solver_failed", f" error={exc}")
+            return None
         timing.mark("ippe")
-        if not ok or not np.isfinite(np.r_[r, t]).all():
+        if not ok or r is None or t is None or not np.isfinite(np.r_[r, t]).all():
             timing.mark("validate")
             report("solver_failed")
             return None
-        projected, _ = cv2.projectPoints(self.square, r, t, self.K, self.D)
+        try:
+            projected, _ = cv2.projectPoints(self.square, r, t, self.K, self.D)
+            depths = self.square @ cv2.Rodrigues(r)[0][2] + t[2, 0]
+        except cv2.error as exc:
+            timing.mark("validate")
+            report("validation_failed", f" error={exc}")
+            return None
         residual = projected.reshape(4, 2) - pixels
-        depths = self.square @ cv2.Rodrigues(r)[0][2] + t[2, 0]
         rms = np.sqrt(np.mean(np.sum(residual**2, axis=1)))
         accepted = min(depths) > 0 and rms <= self.rms_limit
         timing.mark("validate")
@@ -185,3 +197,4 @@ class PadCamera(BaslerCamera):
         self.stop.set()
         if self.worker.is_alive():
             self.worker.join()
+        self.rejected_frames.close()

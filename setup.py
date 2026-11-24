@@ -22,7 +22,6 @@ setup(
     license="MIT",
     entry_points={
         "console_scripts": [
-            "debug_capture = movement_test.debug_capture:main",
             "lms_landing = movement_test.landing:main",
         ],
     },
