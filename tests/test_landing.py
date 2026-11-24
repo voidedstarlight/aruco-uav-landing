@@ -63,9 +63,14 @@ class TestLanding(unittest.TestCase):
         self.assertTrue(np.isnan(msg.position).all())
         self.assertGreater(msg.velocity[0], 0)
         self.assertAlmostEqual(msg.velocity[2], .2)
-        with patch("movement_test.landing.monotonic", return_value=stamp + 1.5 * node.period + .01):
+        with patch("movement_test.landing.monotonic", return_value=stamp + .309):
+            node.tick()
+        np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, msg.velocity)
+        self.assertEqual(node.last_frame, stamp)
+        with patch("movement_test.landing.monotonic", return_value=stamp + .331):
             node.tick()
         np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, [0, 0, 0])
+        self.assertIsNone(node.last_frame)
         node.trajectory.publish.reset_mock()
         status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
         node.tick()

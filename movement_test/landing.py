@@ -12,6 +12,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
 from .model import DESCENT_RATE, LandingModel, ModelMismatch
+from .timing import StageTimings
 from .vision import PadCamera
 
 
@@ -55,6 +56,9 @@ class LandingNode(Node):
         if not np.isfinite(fps) or fps <= 0:
             raise ValueError("camera_fps must be positive")
         self.period = 1 / fps
+        self.max_frame_age = param("max_frame_age_s", 0.330)
+        if not np.isfinite(self.max_frame_age) or self.max_frame_age <= 0:
+            raise ValueError("max_frame_age_s must be positive and finite")
         values = param("initial_weights", [0.0] * 68)
         if len(values) != 68:
             raise ValueError("initial_weights must contain four consecutive rows of 17 values")
@@ -238,19 +242,24 @@ class LandingNode(Node):
         self.last_request = now
         self.get_logger().info("Touchdown confirmed, requesting normal disarm")
 
-    def hold(self):
-        if self.last_frame is not None or self.descent_start is not None:
-            self.restart()
-        self.send([0., 0.], 0.)
-
     def tick(self):
+        timing = StageTimings()
         now = monotonic()
         self.iteration += 1
         frame = None
 
         def report(action, details=""):
             source = "" if frame is None else f" frame_s={frame[0]:.9f} age_ms={(now-frame[0])*1000:.1f}"
-            self.get_logger().info(f"control tick={self.iteration} action={action}{source}{details}")
+            timing.mark("report_prep")
+            self.get_logger().info(f"control tick={self.iteration} action={action}{source}{details} {timing.fields()}")
+
+        def publish(xy, down):
+            self.send(xy, down)
+            timing.mark("setpoint_publish")
+
+        def model_publish(xy, down):
+            timing.mark("model_compute")
+            publish(xy, down)
 
         if self.status is None or now - self.status[0] > 1.5:
             gate = "status_unavailable_or_stale"
@@ -260,9 +269,11 @@ class LandingNode(Node):
             gate = "velocity_unavailable_or_stale"
         else:
             gate = None
+        timing.mark("telemetry_check")
         if gate:
             if self.active:
                 self.restart()
+                timing.mark("reset")
                 self.active = False
             report("idle", f" reason={gate}")
             return
@@ -270,6 +281,7 @@ class LandingNode(Node):
         mode.timestamp = self.get_clock().now().nanoseconds // 1000
         mode.velocity = True
         self.mode.publish(mode)
+        timing.mark("heartbeat_publish")
         if not armed_offboard(self.status[1]):
             report("heartbeat_only", f" arming_state={self.status[1].arming_state}"
                    f" nav_state={self.status[1].nav_state}")
@@ -277,18 +289,26 @@ class LandingNode(Node):
         if not self.active:
             self.restart()
             self.active = True
+            timing.mark("activate")
 
         def hold(reason):
-            self.hold()
+            if self.last_frame is not None or self.descent_start is not None:
+                self.restart()
+                timing.mark("reset")
+            publish([0., 0.], 0.)
             report("hold", f" reason={reason} command_ned_mps={self.command}")
 
         if self.fault:
+            timing.mark("flight_check")
             return hold("model_fault")
         if self.land is None or now - self.land[0] > 1.5:
+            timing.mark("flight_check")
             return hold("land_status_unavailable_or_stale")
         if self.land[1]:
-            self.send([0., 0.], 0.)
+            timing.mark("flight_check")
+            publish([0., 0.], 0.)
             self.request_disarm(now)
+            timing.mark("disarm_check")
             dwell = 0. if self.low_since is None else self.velocities[-1][0] - self.low_since
             report("landed", f" low_vz_dwell_s={dwell:.3f}")
             return
@@ -297,37 +317,49 @@ class LandingNode(Node):
         if height is None and self.pad_z is not None and self.local_z:
             height = self.pad_z - self.local_z[-1][1]
             height_source = "pad_relative_local_z"
+        timing.mark("flight_check")
         if self.descent_start is not None and height is not None and 0 <= height < 0.2:
             self.terminal = True
-            self.send([0., 0.], DESCENT_RATE)
+            publish([0., 0.], DESCENT_RATE)
             report("terminal_descent", f" height_m={height:.3f} source={height_source}")
             return
         if self.terminal:
             return hold("terminal_height_lost_or_above_threshold")
         frame = self.camera.latest()
+        timing.mark("camera_read")
         if frame is None or frame[1] is None:
+            timing.mark("frame_check")
             return hold("no_valid_pose")
         if frame[0] < self.accept_after:
+            timing.mark("frame_check")
             return hold("frame_before_reset")
-        if now - frame[0] > 1.5 * self.period:
+        if now - frame[0] > self.max_frame_age:
+            timing.mark("frame_check")
             return hold("stale_frame")
         stamp, translation = frame
+        timing.mark("frame_check")
         if stamp == self.last_frame:
-            self.send(self.command[:2], self.command[2])
+            publish(self.command[:2], self.command[2])
             report("repeat", f" command_ned_mps={self.command}")
             return
         velocity = self.paired(self.velocities, stamp)
+        timing.mark("pair_velocity")
         attitude = self.paired(self.attitudes, stamp)
+        timing.mark("pair_attitude")
         if velocity is None or attitude is None:
             return hold("unpaired_velocity" if velocity is None else "unpaired_attitude")
         try:
             pad = pad_vector_ned(translation, self.mount, self.lever, attitude)
             position = -pad[:2]
         except ValueError as exc:
+            timing.mark("pad_transform")
             return hold(str(exc))
+        timing.mark("pad_transform")
         try:
-            self.model.step(stamp, position, velocity, self.send)
+            self.model.step(stamp, position, velocity, model_publish)
+            timing.mark("model_commit")
             z = self.paired(self.local_z, stamp)
+            timing.mark("pair_height")
             if z is not None:
                 self.pad_z = z + pad[2]
             if self.command[2] > 0:
@@ -336,6 +368,7 @@ class LandingNode(Node):
             else:
                 self.descent_start = self.low_since = self.last_request = None
             self.last_frame = stamp
+            timing.mark("state_update")
             details = (f" position_ne_m={position.tolist()} velocity_ne_mps={velocity.tolist()}"
                        f" pad_height_m={pad[2]:.4f} setpoint_us={self.command_stamp_us}"
                        f" command_ned_mps={self.command}")
@@ -346,6 +379,7 @@ class LandingNode(Node):
                 report("update", details + f" predicted_delta_ne_m={prediction[:2].tolist()}"
                        f" predicted_velocity_ne_mps={prediction[2:].tolist()}")
         except (ModelMismatch, np.linalg.LinAlgError) as exc:
+            timing.mark("model_error")
             self.fault = True
             self.get_logger().error(f"LMS disabled until Offboard exit: {exc}")
             hold("model_error")

@@ -1,10 +1,11 @@
 """Metric pad observations from the calibrated downward Basler camera."""
 from threading import Event, Lock, Thread
-from time import monotonic
 
 import cv2
 import numpy as np
 from pypylon import pylon
+
+from .timing import StageTimings
 
 
 class BaslerCamera:
@@ -62,17 +63,25 @@ class PadCamera(BaslerCamera):
         self.logger = logger
         self.worker = Thread(target=self.run, daemon=True)
 
-    def locate(self, image, stamp=None):
+    def locate(self, image, stamp=None, timing=None):
+        if timing is None:
+            timing = StageTimings()
         if image.shape[1::-1] != self.size:
             raise ValueError("Image dimensions differ from calibrated ROI")
-        gray = self.clahe.apply(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        timing.mark("grayscale")
+        gray = self.clahe.apply(gray)
+        timing.mark("clahe")
         corners, ids, _ = self.detector.detectMarkers(gray)
+        timing.mark("detect")
         matches = [] if ids is None else np.flatnonzero(ids.ravel() == self.marker)
+        timing.mark("select_target")
         def report(outcome, pose=""):
             if stamp is not None:
                 decoded = [] if ids is None else ids.ravel().tolist()
                 self.logger.info(f"vision frame_s={stamp:.9f} ids={decoded} target={self.marker} "
                                  f"matches={len(matches)} outcome={outcome}{pose}")
+                timing.mark("vision_report")
 
         if len(matches) != 1:
             report("target_absent" if len(matches) == 0 else "ambiguous_target")
@@ -80,7 +89,9 @@ class PadCamera(BaslerCamera):
         pixels = corners[matches[0]].reshape(4, 2)
         ok, r, t = cv2.solvePnP(self.square, pixels, self.K, self.D,
                                 flags=cv2.SOLVEPNP_IPPE_SQUARE)
+        timing.mark("ippe")
         if not ok or not np.isfinite(np.r_[r, t]).all():
+            timing.mark("validate")
             report("solver_failed")
             return None
         projected, _ = cv2.projectPoints(self.square, r, t, self.K, self.D)
@@ -88,6 +99,7 @@ class PadCamera(BaslerCamera):
         depths = self.square @ cv2.Rodrigues(r)[0][2] + t[2, 0]
         rms = np.sqrt(np.mean(np.sum(residual**2, axis=1)))
         accepted = min(depths) > 0 and rms <= self.rms_limit
+        timing.mark("validate")
         if stamp is not None:
             report("accepted" if accepted else "rejected",
                    f" t_camera_m={t.ravel().tolist()} rvec_camera_rad={r.ravel().tolist()}"
@@ -122,25 +134,47 @@ class PadCamera(BaslerCamera):
             converter.OutputPixelFormat = pylon.PixelType_BGR8packed
             cam.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
             while not self.stop.is_set():
-                grab = cam.RetrieveResult(250, pylon.TimeoutHandling_Return)
-                if grab is None:
-                    self.store(None)
-                    self.logger.info("vision outcome=grab_timeout")
-                    continue
-                try:
-                    # Host-side exposure midpoint estimate; USB transfer latency remains.
-                    stamp = monotonic() - self.exposure / 2e6
-                    if grab.GrabSucceeded():
-                        pose = self.locate(converter.Convert(grab).GetArray(), stamp)
-                    else:
-                        pose = None
-                        self.logger.warning(f"vision frame_s={stamp:.9f} outcome=grab_failed "
-                                            f"code={grab.ErrorCode}")
-                    self.store((stamp, pose))
-                finally:
-                    grab.Release()
+                self.capture_frame(cam, converter)
         finally:
             cam.Close()
+
+    def capture_frame(self, cam, converter):
+        timing = StageTimings()
+        grab = None
+        stamp = stored = None
+        try:
+            grab = cam.RetrieveResult(250, pylon.TimeoutHandling_Return)
+            retrieved = timing.mark("grab_wait")
+            if grab is None:
+                self.store(None)
+                timing.mark("store")
+                self.logger.info("vision outcome=grab_timeout")
+                timing.mark("vision_report")
+                return
+            # Host-side exposure midpoint estimate; USB transfer latency remains.
+            stamp = retrieved - self.exposure / 2e6
+            if grab.GrabSucceeded():
+                image = converter.Convert(grab).GetArray()
+                timing.mark("convert")
+                pose = self.locate(image, stamp, timing)
+            else:
+                pose = None
+                self.logger.warning(f"vision frame_s={stamp:.9f} outcome=grab_failed code={grab.ErrorCode}")
+                timing.mark("vision_report")
+            self.store((stamp, pose))
+            stored = timing.mark("store")
+        except Exception:
+            timing.mark("failed_stage")
+            raise
+        finally:
+            if grab is not None:
+                grab.Release()
+                timing.mark("release")
+            timing.mark("finish")
+            source = "" if stamp is None else f" frame_s={stamp:.9f}"
+            ready = "" if stored is None else (
+                f" stored_s={stored:.9f} retrieve_to_store_ms={(stored-retrieved)*1000:.3f}")
+            self.logger.info(f"camera_timing{source}{ready} {timing.fields()}")
 
     def close(self):
         self.stop.set()
