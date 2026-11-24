@@ -177,7 +177,6 @@ class LandingNode(Node):
             self.pad_z = None
         self.range_height = (msg.dist_bottom if msg.dist_bottom_valid and
                              np.isfinite(msg.dist_bottom) and msg.dist_bottom >= 0 else None)
-        self.camera.range_sample = None if self.range_height is None else (stamp, self.range_height)
         if self.descent_start is None or stamp <= self.descent_start or abs(msg.vz) > 0.05:
             self.low_since = None
         elif self.low_since is None:

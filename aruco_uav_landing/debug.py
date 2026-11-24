@@ -24,13 +24,13 @@ class DebugFrameWriter:
         self.queue = Queue(maxsize=4)
         self.worker = Thread(target=self._write, daemon=True)
 
-    def submit(self, image, stamp, outcome, *, wait=False):
+    def submit(self, image, stamp, outcome):
         path = self.directory / f"{stamp:.9f}_{outcome}.png"
         if not self.worker.is_alive():
             self.worker.start()
         try:
             # The camera can reuse its conversion buffer on the next grab.
-            self.queue.put((image.copy(), path), block=wait)
+            self.queue.put_nowait((image.copy(), path))
         except Full:
             self.logger.warning(f"Debug image queue full, skipped {path}")
 

@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Measure detection coverage on the nested ID 8 / ID 14 print with a Basler camera."""
 import argparse
+from collections import Counter, defaultdict
 import csv
 from dataclasses import dataclass
 import logging
 from pathlib import Path
 import select
 import sys
-from time import time_ns
+from time import perf_counter_ns, time_ns
 
 import cv2
 import numpy as np
@@ -21,7 +22,7 @@ CORNER_FIELDS = [f"corner{i}_{axis}_px" for i in range(4) for axis in ("u", "v")
 CSV_FIELDS = ["frame", "host_receive_unix_ns", "marker_id", "status", *CORNER_FIELDS,
               "marker_in_camera_x_m", "marker_in_camera_y_m", "marker_in_camera_z_m",
               "camera_in_marker_x_m", "camera_in_marker_y_m", "camera_in_marker_z_m",
-              "reprojection_rms_px"]
+              "reprojection_rms_px", "camera_grab_ms", "marker_detection_ms", "pose_estimation_ms"]
 
 
 @dataclass
@@ -46,7 +47,9 @@ def measure_frame(camera, image, squares, stats):
     if image.shape[1::-1] != camera.size:
         raise ValueError("Image dimensions differ from calibrated ROI")
     gray = camera.clahe.apply(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+    started = perf_counter_ns()
     corners, ids, _ = camera.detector.detectMarkers(gray)
+    detection_ms = (perf_counter_ns() - started) / 1e6
     rows = []
     if ids is None:
         return rows
@@ -58,14 +61,20 @@ def measure_frame(camera, image, squares, stats):
         for index in matches:
             pixels = corners[index].reshape(4, 2)
             row = dict(zip(CORNER_FIELDS, pixels.ravel()))
-            row.update(marker_id=marker, status="ambiguous_id")
+            row.update(marker_id=marker, status="ambiguous_id", marker_detection_ms=detection_ms)
             rows.append(row)
             if len(matches) > 1:
                 continue
             row["status"] = "solver_failed"
+            started = perf_counter_ns()
             try:
                 ok, r, t = cv2.solvePnP(square, pixels, camera.K, camera.D,
                                         flags=cv2.SOLVEPNP_IPPE_SQUARE)
+            except cv2.error:
+                continue
+            finally:
+                row["pose_estimation_ms"] = (perf_counter_ns() - started) / 1e6
+            try:
                 if not ok or r is None or t is None or not np.isfinite(np.r_[r, t]).all():
                     continue
                 rotation = cv2.Rodrigues(r)[0]
@@ -91,25 +100,37 @@ def run(camera, squares, stats, writer):
     cam = camera.configured_device()
     cam.Open()
     frames = 0
+    height_bins = defaultdict(Counter)
     try:
         camera.configure_acquisition(cam)
         converter = pylon.ImageFormatConverter()
         converter.OutputPixelFormat = pylon.PixelType_BGR8packed
         cam.StartGrabbing(pylon.GrabStrategy_LatestImageOnly)
         print("Move the camera over the print. Press Enter to finish.", flush=True)
+        print("Cumulative accepted poses by camera height in cm (lower bound inclusive).")
         while not select.select([sys.stdin], [], [], 0)[0]:
+            started = perf_counter_ns()
             grab = cam.RetrieveResult(250, pylon.TimeoutHandling_Return)
-            if grab is None:
-                continue
-            try:
-                if grab.GrabSucceeded():
-                    received_ns = time_ns()
-                    frames += 1
-                    rows = measure_frame(camera, converter.Convert(grab).GetArray(), squares, stats)
-                    for row in rows:
-                        writer.writerow(dict(frame=frames, host_receive_unix_ns=received_ns, **row))
-            finally:
-                grab.Release()
+            grab_ms = (perf_counter_ns() - started) / 1e6
+            if grab is not None:
+                try:
+                    if grab.GrabSucceeded():
+                        received_ns = time_ns()
+                        frames += 1
+                        rows = measure_frame(camera, converter.Convert(grab).GetArray(), squares, stats)
+                        for row in rows:
+                            writer.writerow(dict(frame=frames, host_receive_unix_ns=received_ns,
+                                                 camera_grab_ms=grab_ms, **row))
+                            if row["status"] == "accepted":
+                                bin_index = int(abs(row["camera_in_marker_z_m"]) * 10)
+                                height_bins[bin_index][row["marker_id"]] += 1
+                finally:
+                    grab.Release()
+            summary = []
+            for index, counts in sorted(height_bins.items()):
+                by_id = ", ".join(f"ID {marker}={counts[marker]}" for marker in squares)
+                summary.append(f"[{index * 10},{(index + 1) * 10}) cm: {by_id}")
+            print(f"Frames {frames} | " + (" | ".join(summary) or "No accepted poses yet"), flush=True)
         sys.stdin.readline()
     except KeyboardInterrupt:
         pass
