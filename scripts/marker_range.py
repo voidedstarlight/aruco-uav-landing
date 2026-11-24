@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure nested ID 8 / ID 14 coverage with ArUco3 at a minimum marker-length ratio of 0.01."""
+"""Measure nested ID 8 / ID 14 coverage with the standalone rmsalinas/aruco2 detector."""
 import argparse
 from collections import Counter, defaultdict
 import csv
@@ -153,11 +153,12 @@ def main():
     params = yaml.safe_load(args.config.read_text())["/**"]["ros__parameters"]
     params["marker_length_m"] = sizes[8]
     camera = PadCamera(params.get, params["camera_fps"], logging.getLogger(__name__))
-    detector_params = camera.detector.getDetectorParameters()
-    detector_params.useAruco3Detection = True
-    detector_params.minSideLengthCanonicalImg = 32
-    detector_params.minMarkerLengthRatioOriginalImg = 0.01
-    camera.detector.setDetectorParameters(detector_params)
+    try:
+        import aruco2_bench
+    except ImportError as exc:
+        parser.exit(1, f"Cannot load the Pi's native ArUco2 bench module: {exc}\n")
+    aruco2_bench.set_threads(cv2.getNumThreads())
+    camera.detector = aruco2_bench
     squares = {marker: camera.square * (side / sizes[8]) for marker, side in sizes.items()}
     stats = {marker: Coverage() for marker in sizes}
     try:
@@ -167,7 +168,7 @@ def main():
     with output:
         writer = csv.DictWriter(output, fieldnames=CSV_FIELDS)
         writer.writeheader()
-        print(f"Writing detections to {args.csv.resolve()}", flush=True)
+        print(f"ArUco2 (DICT_4X4_50). Writing detections to {args.csv.resolve()}", flush=True)
         frames = run(camera, squares, stats, writer)
     print(f"Processed {frames} frames. Distances in metres, relative to each printed marker.")
     for marker, s in stats.items():
