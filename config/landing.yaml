@@ -8,8 +8,11 @@
     # Evetar M118B0418W, 4 mm (2000036385). ChArUco held-out RMS: 0.567 px.
     camera_matrix: [1148.008395831626, 0.0, 972.4340613374969, 0.0, 1149.5357491156262, 606.780904689578, 0.0, 0.0, 1.0]
     distortion_coefficients: [-0.30293668227523174, 0.12607882823991556, -0.0012718502355792405, -0.0007072856115344126, -0.01042430945015516]
-    marker_length_m: 0.1774
+    marker_length_m: 0.254  # Outer black square on the two-sheet nested print
     marker_id: 8  # DICT_4X4_50
+
+    nested_marker_id: 14
+    nested_marker_length_m: 0.02032
 
     # Nominal mount orientation. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]

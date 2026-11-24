@@ -128,6 +128,26 @@ class TestSquarePose(TestCase):
             for path in saved[1:]:
                 np.testing.assert_array_equal(cv2.imread(str(path)), image)
 
+    def test_nested_markers_share_metric_centre_and_prefer_valid_outer_pose(self):
+        camera = self.make_camera(marker_length_m=.254, nested_marker_id=14, nested_marker_length_m=.02032)
+        translation = np.array([.03, -.02, .55])
+        rotation = np.array([2.8, .15, -.2])
+        pixels = {marker: cv2.projectPoints(square, rotation, translation, camera.K, camera.D)[0]
+                  .reshape(1, 4, 2).astype(np.float32)
+                  for marker, square in camera.squares.items()}
+        camera.detector = MagicMock()
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        for ids, expected in [([14], 14), ([14, 8], 8), ([8, 8, 14], 14)]:
+            camera.detector.detectMarkers.return_value = ([pixels[i] for i in ids], np.array(ids), [])
+            np.testing.assert_allclose(camera.locate(image, 12.), translation, atol=1e-5)
+            self.assertIn(f"target={expected} matches=1 outcome=accepted", camera.logger.info.call_args.args[0])
+
+        bad_outer = pixels[8].copy()
+        bad_outer[0, 0] += [50., -45.]
+        camera.detector.detectMarkers.return_value = ([bad_outer, pixels[14]], np.array([8, 14]), [])
+        np.testing.assert_allclose(camera.locate(image, 13.), translation, atol=1e-5)
+        self.assertIn("attempts=8:rejected,14:accepted", camera.logger.info.call_args.args[0])
+
     def test_tilted_marker_translation(self):
         camera = self.make_camera()
         # Project the four decoded corners independently of the solver's model.

@@ -29,6 +29,14 @@ class PadCamera:
             raise ValueError("Invalid camera intrinsics, acquisition settings or marker geometry")
         # IPPE_SQUARE requires this marker-centered order, matching ArUco's decoded corners.
         self.square = side / 2 * np.array([[-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0]])
+        # Both markers are concentric. Try the outer marker first for its wider corner spacing.
+        self.squares = {self.marker: self.square}
+        inner = param("nested_marker_id", -1)  # Existing single-marker configs remain single-marker.
+        inner_side = param("nested_marker_length_m", 0.02032)
+        if inner != -1:
+            if not 0 <= inner < 50 or inner == self.marker or not np.isfinite(inner_side) or inner_side <= 0:
+                raise ValueError("Invalid nested marker ID or length")
+            self.squares[inner] = self.square * (inner_side / side)
         params = cv2.aruco.DetectorParameters()
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
@@ -76,56 +84,63 @@ class PadCamera:
         timing.mark("clahe")
         corners, ids, _ = self.detector.detectMarkers(gray)
         timing.mark("detect")
-        matches = [] if ids is None else np.flatnonzero(ids.ravel() == self.marker)
+        decoded = [] if ids is None else ids.ravel().tolist()
         timing.mark("select_target")
+        outcome, details, pose = "target_absent", "", None
+        target, matches = self.marker, 0
+        attempts = []
+        for marker, square in self.squares.items():
+            count = decoded.count(marker)
+            if not count:
+                continue
+            target, matches = marker, count
+            if count == 1:
+                pixels = corners[decoded.index(marker)].reshape(4, 2)
+                pose, outcome, details = self.solve_pose(square, pixels, timing)
+            else:
+                outcome, details = "ambiguous_target", ""
+            attempts.append(f"{marker}:{outcome}")
+            if pose is not None:
+                break
 
-        def report(outcome, pose=""):
-            if stamp is not None:
-                decoded = [] if ids is None else ids.ravel().tolist()
-                self.logger.info(f"vision frame_s={stamp:.9f} ids={decoded} target={self.marker} "
-                                 f"matches={len(matches)} outcome={outcome}{pose}")
-                timing.mark("vision_report")
-                if decoded and outcome != "accepted":
-                    self.rejected_frames.submit(image, stamp, outcome)
-                    timing.mark("debug_enqueue")
+        if stamp is not None:
+            self.logger.info(f"vision frame_s={stamp:.9f} ids={decoded} target={target} "
+                             f"matches={matches} outcome={outcome}{details} attempts={','.join(attempts)}")
+            timing.mark("vision_report")
+            if decoded and pose is None:
+                self.rejected_frames.submit(image, stamp, outcome)
+                timing.mark("debug_enqueue")
+        return pose
 
-        if len(matches) != 1:
-            report("target_absent" if len(matches) == 0 else "ambiguous_target")
-            return None
-        pixels = corners[matches[0]].reshape(4, 2)
+    def solve_pose(self, square, pixels, timing):
         try:
-            ok, r, t = cv2.solvePnP(self.square, pixels, self.K, self.D,
+            ok, r, t = cv2.solvePnP(square, pixels, self.K, self.D,
                                     flags=cv2.SOLVEPNP_IPPE_SQUARE)
         except cv2.error as exc:
             timing.mark("ippe")
-            report("solver_failed", f" error={exc}")
-            return None
+            return None, "solver_failed", f" error={exc}"
         timing.mark("ippe")
         if not ok or r is None or t is None or not np.isfinite(np.r_[r, t]).all():
             timing.mark("validate")
-            report("solver_failed")
-            return None
+            return None, "solver_failed", ""
         try:
-            projected, _ = cv2.projectPoints(self.square, r, t, self.K, self.D)
+            projected, _ = cv2.projectPoints(square, r, t, self.K, self.D)
             rotation = cv2.Rodrigues(r)[0]
-            depths = self.square @ rotation[2] + t[2, 0]
+            depths = square @ rotation[2] + t[2, 0]
         except cv2.error as exc:
             timing.mark("validate")
-            report("validation_failed", f" error={exc}")
-            return None
+            return None, "validation_failed", f" error={exc}"
         residual = projected.reshape(4, 2) - pixels
         rms = np.sqrt(np.mean(np.sum(residual**2, axis=1)))
         accepted = min(depths) > 0 and rms <= self.rms_limit
         timing.mark("validate")
-        if stamp is not None:
-            report("accepted" if accepted else "rejected",
-                   f" t_camera_m={t.ravel().tolist()} rvec_camera_rad={r.ravel().tolist()}"
+        details = (f" t_camera_m={t.ravel().tolist()} rvec_camera_rad={r.ravel().tolist()}"
                    f" reprojection_rms_px={rms:.4f} min_depth_m={min(depths):.4f}")
         if accepted:
             # Perpendicular distance from the optical centre to the pad plane.
             self.visual_height = abs(float(rotation[:, 2] @ t.ravel()))
-            return t.ravel()
-        return None
+            return t.ravel(), "accepted", details
+        return None, "rejected", details
 
     def store(self, observation, skipped=0):
         with self.lock:
