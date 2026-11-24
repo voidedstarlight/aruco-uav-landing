@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure detection coverage on the nested ID 8 / ID 14 print with a Basler camera."""
+"""Measure nested ID 8 / ID 14 coverage with ArUco3 at a minimum marker-length ratio of 0.01."""
 import argparse
 from collections import Counter, defaultdict
 import csv
@@ -153,6 +153,11 @@ def main():
     params = yaml.safe_load(args.config.read_text())["/**"]["ros__parameters"]
     params["marker_length_m"] = sizes[8]
     camera = PadCamera(params.get, params["camera_fps"], logging.getLogger(__name__))
+    detector_params = camera.detector.getDetectorParameters()
+    detector_params.useAruco3Detection = True
+    detector_params.minSideLengthCanonicalImg = 32
+    detector_params.minMarkerLengthRatioOriginalImg = 0.01
+    camera.detector.setDetectorParameters(detector_params)
     squares = {marker: camera.square * (side / sizes[8]) for marker, side in sizes.items()}
     stats = {marker: Coverage() for marker in sizes}
     try:
