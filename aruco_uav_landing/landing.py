@@ -60,6 +60,13 @@ def pad_heading(top_axis_camera, mount, q):
     return heading, np.arctan2(np.sin(difference), np.cos(difference))
 
 
+def pad_xy(ne, heading):
+    """Horizontal components along printed right (+X) and printed top (+Y)."""
+    north, east = ne
+    c, s = np.cos(heading), np.sin(heading)
+    return [float(east * c - north * s), float(north * c + east * s)]
+
+
 class LandingNode(Node):
     def __init__(self):
         self.camera = None
@@ -99,6 +106,7 @@ class LandingNode(Node):
         self.local_z = deque(maxlen=128)
         self.range_height = None
         self.velocities = deque(maxlen=128)
+        self.velocity_down = nan
         self.attitudes = deque(maxlen=128)
         self.resets = {}
         self.seen = {}
@@ -120,6 +128,7 @@ class LandingNode(Node):
         self.descent_start = self.low_since = self.last_request = None
         self.pad_z = None
         self.terminal = False
+        self.last_pad_measurement = None  # (exposure time, signed aircraft XY on pad, pad heading)
         self.accept_after = monotonic() if accept_after is None else accept_after
         self.last_frame = None
         self.last_sequence = None
@@ -190,6 +199,7 @@ class LandingNode(Node):
         stamp = self.record(self.velocities, msg, resets, velocity if valid else None)
         if stamp is None:
             return
+        self.velocity_down = msg.vz
         if self.local_z and self.local_z[-1][0] < self.accept_after:
             self.local_z.clear()
         if msg.z_valid and np.isfinite(msg.z):
@@ -266,6 +276,41 @@ class LandingNode(Node):
         self.command_pub.publish(cmd)
         self.last_request = now
         self.get_logger().info("Touchdown confirmed, requesting normal disarm")
+
+    def observe_terminal_pose(self, now, frame):
+        if frame is None or frame[1] is None:
+            return "no_pose"
+        stamp, pose = frame
+        if stamp < self.accept_after or now - stamp > self.max_frame_age:
+            return "expired"
+        if self.last_pad_measurement is not None and stamp == self.last_pad_measurement[0]:
+            return "current"
+        attitude = self.paired(self.attitudes, stamp)
+        if attitude is None:
+            return "unpaired_attitude"
+        try:
+            pad = pad_vector_ned(pose.centre_camera_m, self.mount, self.lever, attitude)
+            heading, _ = pad_heading(pose.top_axis_camera, self.mount, attitude)
+        except ValueError:
+            return "invalid_pose"
+        if not np.isfinite(heading):
+            return "invalid_heading"
+        self.last_pad_measurement = stamp, pad_xy(-pad[:2], heading), heading
+        return "current"
+
+    def terminal_measurements(self, now, frame):
+        pose_status = self.observe_terminal_pose(now, frame)
+        velocity_stamp, velocity = self.velocities[-1]
+        details = (f" pose_status={pose_status} velocity_ne_mps={velocity.tolist()}"
+                   f" velocity_down_mps={self.velocity_down:.4f} velocity_sample_s={velocity_stamp:.9f}"
+                   f" velocity_age_ms={(now-velocity_stamp)*1000:.1f}")
+        if self.last_pad_measurement is None:
+            return details + " pad_error_source=unavailable pad_error_xy_m=unavailable velocity_pad_xy_mps=unavailable"
+        pose_stamp, error_xy, heading = self.last_pad_measurement
+        source = "current_frame" if pose_status == "current" else "last_valid"
+        return (details + f" pad_error_source={source} pad_pose_s={pose_stamp:.9f}"
+                f" pad_pose_age_ms={(now-pose_stamp)*1000:.1f} pad_error_xy_m={error_xy}"
+                f" velocity_pad_xy_mps={pad_xy(velocity, heading)}")
 
     def tick(self):
         timing = StageTimings()
@@ -351,9 +396,13 @@ class LandingNode(Node):
             height_source = "pad_relative_local_z"
         timing.mark("flight_check")
         if self.descent_start is not None and height is not None and 0 <= height < 0.2:
+            entry = not self.terminal
             self.terminal = True
             publish([0., 0.], DESCENT_RATE)
-            report("terminal_descent", f" height_m={height:.3f} source={height_source}")
+            _, frame = self.camera.latest_pose_with_sequence()
+            measurements = self.terminal_measurements(now, frame)
+            report("terminal_descent", f" height_m={height:.3f} source={height_source}"
+                   f" terminal_entry={int(entry)}{measurements}")
             return
         if self.terminal:
             return hold("terminal_height_lost_or_above_threshold")
@@ -408,6 +457,8 @@ class LandingNode(Node):
                 self.pad_yaw = heading
             self.model.step(stamp, position, velocity, model_publish, skipped_frame=elapsed_frames == 2)
             timing.mark("model_commit")
+            if np.isfinite(heading):
+                self.last_pad_measurement = stamp, pad_xy(position, heading), heading
             z = self.paired(self.local_z, stamp)
             timing.mark("pair_height")
             if z is not None:

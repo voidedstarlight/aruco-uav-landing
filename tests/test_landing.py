@@ -1,3 +1,5 @@
+import json
+import re
 import unittest
 from time import monotonic
 from unittest.mock import MagicMock, patch
@@ -49,7 +51,52 @@ class TestLanding(unittest.TestCase):
         node.mode = MagicMock()
         node.trajectory = MagicMock()
         node.command_pub = MagicMock()
+        node.camera.latest_pose_with_sequence.return_value = (0, None)
         return node
+
+    def test_terminal_logs_signed_pad_error_and_live_velocity_through_marker_loss(self):
+        node = self.make_node()
+        start = monotonic()
+        node.active = True
+        node.descent_start = start
+        node.range_height = .15
+        status = VehicleStatus()
+        status.arming_state = VehicleStatus.ARMING_STATE_ARMED
+        status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
+        node.status, node.land = (start, status), (start, False)
+        node.attitudes.append((start, [1., 0., 0., 0.]))
+        # With the configured mount, printed top points east, right points south.
+        pose = PadPose(np.array([-.2, .1, .15]), np.array([1., 0., 0.]))
+        node.camera.latest_pose_with_sequence.return_value = 1, (start, pose)
+
+        def tick(offset, velocity):
+            node.velocities.append((start + offset, np.array(velocity)))
+            node.velocity_down = .08
+            with patch.object(node, "get_logger") as logger, patch(
+                    "aruco_uav_landing.landing.monotonic", return_value=start + offset):
+                node.tick()
+            return logger.return_value.info.call_args.args[0]
+
+        def vector(log, field):
+            return json.loads(re.search(rf"\b{field}=(\[[^\]]+\])", log)[1])
+
+        entry = tick(.05, [.4, -.2])
+        self.assertIn("action=terminal_descent", entry)
+        self.assertIn("terminal_entry=1", entry)
+        self.assertIn("pad_error_source=current_frame", entry)
+        np.testing.assert_allclose(vector(entry, "pad_error_xy_m"), [-.1, .2])
+        np.testing.assert_allclose(vector(entry, "velocity_pad_xy_mps"), [-.4, -.2])
+        self.assertIn("velocity_down_mps=0.0800", entry)
+        node.camera.latest_pose_with_sequence.return_value = 2, (start + .10, None)
+        missing = tick(.15, [-.3, .1])
+        self.assertIn("terminal_entry=0", missing)
+        self.assertIn("pose_status=no_pose", missing)
+        self.assertIn("pad_error_source=last_valid", missing)
+        self.assertIn("pad_pose_age_ms=150.0", missing)
+        np.testing.assert_allclose(vector(missing, "pad_error_xy_m"), [-.1, .2])
+        np.testing.assert_allclose(vector(missing, "velocity_pad_xy_mps"), [.3, .1])
+        node.restart()
+        self.assertIn("pad_error_source=unavailable", node.terminal_measurements(start + .15, None))
 
     def test_arming_offboard_loss_and_stale_vision(self):
         node = self.make_node()
