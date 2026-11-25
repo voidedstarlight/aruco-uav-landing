@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from importlib.util import find_spec
 from pathlib import Path
+from queue import Queue
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
 from unittest.mock import MagicMock, patch
@@ -76,8 +77,42 @@ class TestSquarePose(TestCase):
                     self.assertEqual(saved.name, f"12.250000000_{expected}.png")
                     np.testing.assert_array_equal(cv2.imread(str(saved)), original)
 
+    def test_marker_loss_captures_only_transitions_and_original_pixels(self):
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        with TemporaryDirectory() as tmp:
+            camera = self.make_camera(nested_marker_id=14, loss_frame_dir=tmp,
+                                      rejected_frame_dir=str(Path(tmp) / "rejected"))
+            image = np.empty((480, 640, 3), np.uint8)
+            # Leave room for both bursts even if the disk thread has not run yet.
+            camera.loss_frames.queue = Queue(maxsize=8)
+            expected = {}
+            try:
+                for stamp, marker in enumerate([None, 8, 14, None, None, None, None, 8, 7, 14]):
+                    image.fill(230 + stamp)
+                    if marker is not None:
+                        image[160:320, 240:400] = cv2.aruco.generateImageMarker(
+                            dictionary, marker, 160)[:, :, None]
+                    camera.locate(image, float(stamp))
+                    if stamp in (2, 3, 4, 5, 7, 8):
+                        expected[stamp] = image.copy()
+            finally:
+                camera.close()
+            saved = list(Path(tmp).glob("*/loss_*/*.png"))
+            self.assertEqual(len(saved), len(expected))
+            for path in saved:
+                stamp = int(float(path.name.split("_")[0]))
+                np.testing.assert_array_equal(cv2.imread(str(path)), expected.pop(stamp))
+                start = 3 if stamp < 7 else 8
+                self.assertEqual(path.parent.name, f"loss_{start:.9f}")
+                label = "accepted" if stamp < start else f"target_absent_{stamp - start + 1}"
+                self.assertEqual(path.name, f"{stamp:.9f}_{label}.png")
+            self.assertFalse(expected)
+
     def test_capture_timing_matches_stored_frame_and_executed_stages(self):
-        camera = self.make_camera()
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        camera = self.make_camera(loss_frame_dir=tmp.name)
+        self.addCleanup(camera.close)
         cam, converter = MagicMock(), MagicMock()
         grab = cam.RetrieveResult.return_value
         grab.GrabSucceeded.return_value = True

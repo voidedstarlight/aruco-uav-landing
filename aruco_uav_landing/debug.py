@@ -24,13 +24,15 @@ class DebugFrameWriter:
         self.queue = Queue(maxsize=4)
         self.worker = Thread(target=self._write, daemon=True)
 
-    def submit(self, image, stamp, outcome):
-        path = self.directory / f"{stamp:.9f}_{outcome}.png"
+    def submit(self, image, stamp, outcome, *, subdir=""):
+        path = self.directory / subdir / f"{stamp:.9f}_{outcome}.png"
+        self._enqueue(image.copy(), path)
+
+    def _enqueue(self, image, path):
         if not self.worker.is_alive():
             self.worker.start()
         try:
-            # The camera can reuse its conversion buffer on the next grab.
-            self.queue.put_nowait((image.copy(), path))
+            self.queue.put_nowait((image, path))
         except Full:
             self.logger.warning(f"Debug image queue full, skipped {path}")
 
@@ -48,3 +50,30 @@ class DebugFrameWriter:
         if self.worker.is_alive():
             self.queue.put(None)
             self.worker.join()
+
+
+class MarkerLossWriter(DebugFrameWriter):
+    """Keep one accepted image until the first frame without either target."""
+
+    def __init__(self, directory, logger):
+        super().__init__(directory, logger)
+        self.last_accepted = None
+        self.loss_directory = None
+        self.misses = 0
+
+    def observe(self, image, stamp, outcome):
+        if outcome != "target_absent":
+            self.loss_directory = None
+            if outcome == "accepted":
+                self.last_accepted = (stamp, image.copy())
+            return
+
+        if self.last_accepted is not None:
+            accepted_stamp, accepted_image = self.last_accepted
+            self.last_accepted = None
+            self.loss_directory = f"loss_{stamp:.9f}"
+            self.misses = 0
+            self._enqueue(accepted_image, self.directory / self.loss_directory / f"{accepted_stamp:.9f}_accepted.png")
+        if self.loss_directory is not None and self.misses < 3:
+            self.misses += 1
+            self.submit(image, stamp, f"target_absent_{self.misses}", subdir=self.loss_directory)

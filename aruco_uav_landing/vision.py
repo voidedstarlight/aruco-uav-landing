@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 from pypylon import pylon
 
-from .debug import DebugFrameWriter
+from .debug import DebugFrameWriter, MarkerLossWriter
 from .timing import StageTimings
 
 
@@ -66,6 +66,7 @@ class PadCamera:
         self.stop = Event()
         self.logger = logger
         self.rejected_frames = DebugFrameWriter(param("rejected_frame_dir", "~/debug_frames/rejected"), logger)
+        self.loss_frames = MarkerLossWriter(param("loss_frame_dir", "~/debug_frames/marker_loss"), logger)
         self.worker = Thread(target=self.run, daemon=True)
 
     def configure_acquisition(self, cam):
@@ -122,6 +123,8 @@ class PadCamera:
             self.logger.info(f"vision frame_s={stamp:.9f} ids={decoded} target={target} "
                              f"matches={matches} outcome={outcome}{details} attempts={','.join(attempts)}")
             timing.mark("vision_report")
+            self.loss_frames.observe(image, stamp, outcome)
+            timing.mark("loss_capture")
             if decoded and pose is None:
                 self.rejected_frames.submit(image, stamp, outcome)
                 timing.mark("debug_enqueue")
@@ -232,3 +235,4 @@ class PadCamera:
         if self.worker.is_alive():
             self.worker.join()
         self.rejected_frames.close()
+        self.loss_frames.close()
