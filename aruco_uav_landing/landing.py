@@ -26,15 +26,19 @@ def armed_offboard(status):
             and status.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD)
 
 
-def pad_vector_ned(translation, mount, lever, q):
-    """Vector from vehicle to fixed pad, NED metres. q rotates FRD into NED."""
+def body_to_ned(vector, q):
+    """Rotate FRD vectors into local NED using the exposure-time attitude."""
     norm = np.linalg.norm(q)
     if not 0.99 <= norm <= 1.01:
         raise ValueError("Invalid attitude quaternion")
     w, x, y, z = np.asarray(q) / norm
     axis = np.array([x, y, z])
-    body = lever + mount @ translation
-    ned = body + 2 * np.cross(axis, np.cross(axis, body) + w * body)
+    return vector + 2 * np.cross(axis, np.cross(axis, vector) + w * vector)
+
+
+def pad_vector_ned(translation, mount, lever, q):
+    """Vector from vehicle to fixed pad, NED metres."""
+    ned = body_to_ned(lever + mount @ translation, q)
     if not np.isfinite(ned).all() or ned[2] <= 0:
         raise ValueError("Pad must be below aircraft")
     return ned
@@ -42,6 +46,18 @@ def pad_vector_ned(translation, mount, lever, q):
 
 def pad_relative_position(translation, mount, lever, q):
     return -pad_vector_ned(translation, mount, lever, q)[:2]
+
+
+def pad_heading(top_axis_camera, mount, q):
+    """Return absolute printed-top azimuth and signed nose-to-top error, radians."""
+    top, nose = body_to_ned(np.array([mount @ top_axis_camera, [1., 0., 0.]]), q)
+    if not np.isfinite(top).all() or np.hypot(top[0], top[1]) < 1e-6:
+        return nan, nan
+    heading = np.arctan2(top[1], top[0])
+    if np.hypot(nose[0], nose[1]) < 1e-6:
+        return heading, nan
+    difference = heading - np.arctan2(nose[1], nose[0])
+    return heading, np.arctan2(np.sin(difference), np.cos(difference))
 
 
 class LandingNode(Node):
@@ -99,7 +115,7 @@ class LandingNode(Node):
         self.create_timer(min(0.05, self.period / 4), self.tick)
         self.camera.worker.start()
 
-    def restart(self, accept_after=None):
+    def restart(self, accept_after=None, *, keep_heading=False):
         self.model.reset()
         self.descent_start = self.low_since = self.last_request = None
         self.pad_z = None
@@ -109,6 +125,8 @@ class LandingNode(Node):
         self.last_sequence = None
         self.frame_hold = False
         self.command = [0., 0., 0.]
+        if not keep_heading:
+            self.pad_yaw = nan
 
     def timestamp(self, message, max_age):
         # PX4 bridge synchronizes publication time. Recover the sample time
@@ -223,7 +241,8 @@ class LandingNode(Node):
         msg.timestamp = self.get_clock().now().nanoseconds // 1000
         msg.position = msg.acceleration = msg.jerk = [nan] * 3
         msg.velocity = [float(xy[0]), float(xy[1]), down]
-        msg.yaw = msg.yawspeed = nan
+        msg.yaw = float(self.pad_yaw)
+        msg.yawspeed = nan
         self.trajectory.publish(msg)
         self.command = list(msg.velocity)
         self.command_stamp_us = msg.timestamp
@@ -253,14 +272,17 @@ class LandingNode(Node):
         now = monotonic()
         self.iteration += 1
         frame = None
+        yaw_log = ""
 
         def report(action, details=""):
             source = "" if frame is None else f" frame_s={frame[0]:.9f} age_ms={(now-frame[0])*1000:.1f}"
             timing.mark("report_prep")
-            self.get_logger().info(f"control tick={self.iteration} action={action}{source}{details} {timing.fields()}")
+            self.get_logger().info(f"control tick={self.iteration} action={action}{source}{details}{yaw_log} {timing.fields()}")
 
         def publish(xy, down):
+            nonlocal yaw_log
             self.send(xy, down)
+            yaw_log = f" yaw_setpoint_rad={self.pad_yaw:.5f}"
             timing.mark("setpoint_publish")
 
         def model_publish(xy, down):
@@ -299,7 +321,7 @@ class LandingNode(Node):
 
         def hold(reason, *, preserve_model=False):
             if not preserve_model and (self.last_frame is not None or self.descent_start is not None):
-                self.restart()
+                self.restart(keep_heading=True)
                 timing.mark("reset")
             publish([0., 0.], 0.)
             if preserve_model and not self.frame_hold:
@@ -335,7 +357,7 @@ class LandingNode(Node):
             return
         if self.terminal:
             return hold("terminal_height_lost_or_above_threshold")
-        sequence, frame = self.camera.latest_with_sequence()
+        sequence, frame = self.camera.latest_pose_with_sequence()
         timing.mark("camera_read")
         elapsed_frames = 0 if self.last_sequence is None else sequence - self.last_sequence
 
@@ -356,7 +378,7 @@ class LandingNode(Node):
         if now - frame[0] > self.max_frame_age:
             timing.mark("frame_check")
             return hold_for_frame("stale_frame")
-        stamp, translation = frame
+        stamp, pose = frame
         timing.mark("frame_check")
         if stamp == self.last_frame:
             publish(self.command[:2], self.command[2])
@@ -369,7 +391,8 @@ class LandingNode(Node):
         if velocity is None or attitude is None:
             return hold_for_frame("unpaired_velocity" if velocity is None else "unpaired_attitude")
         try:
-            pad = pad_vector_ned(translation, self.mount, self.lever, attitude)
+            pad = pad_vector_ned(pose.centre_camera_m, self.mount, self.lever, attitude)
+            heading, yaw_error = pad_heading(pose.top_axis_camera, self.mount, attitude)
             position = -pad[:2]
         except ValueError as exc:
             timing.mark("pad_transform")
@@ -379,8 +402,10 @@ class LandingNode(Node):
             if elapsed_frames > 2:
                 # Two or more observations passed between control reads. This
                 # fresh frame can be the first sample of the new warmup.
-                self.restart(accept_after=stamp)
+                self.restart(accept_after=stamp, keep_heading=True)
                 timing.mark("reset")
+            if np.isfinite(heading):
+                self.pad_yaw = heading
             self.model.step(stamp, position, velocity, model_publish, skipped_frame=elapsed_frames == 2)
             timing.mark("model_commit")
             z = self.paired(self.local_z, stamp)
@@ -398,7 +423,7 @@ class LandingNode(Node):
             timing.mark("state_update")
             details = (f" position_ne_m={position.tolist()} velocity_ne_mps={velocity.tolist()}"
                        f" pad_height_m={pad[2]:.4f} setpoint_us={self.command_stamp_us}"
-                       f" command_ned_mps={self.command}")
+                       f" command_ned_mps={self.command} yaw_error_rad={yaw_error:.5f}")
             if self.model.pending is None:
                 report("warmup", details)
             else:

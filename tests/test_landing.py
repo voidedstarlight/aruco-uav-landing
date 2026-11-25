@@ -7,11 +7,28 @@ import rclpy
 from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
 from rclpy.parameter import Parameter
 
-from aruco_uav_landing.landing import LandingNode, pad_relative_position
+from aruco_uav_landing.landing import LandingNode, pad_heading, pad_relative_position
+from aruco_uav_landing.vision import PadPose
 from tests.test_model import initial_prior
 
 
 class TestLanding(unittest.TestCase):
+    def test_heading_uses_horizontal_projection_and_short_arc(self):
+        yaw, pitch, roll = np.deg2rad([179., 23., -14.])
+        c, p, r = np.cos([yaw/2, pitch/2, roll/2])
+        s, t, u = np.sin([yaw/2, pitch/2, roll/2])
+        q = np.array([c*p*r+s*t*u, c*p*u-s*t*r, c*t*r+s*p*u, s*p*r-c*t*u])
+        cy, cp, cr = np.cos([yaw, pitch, roll])
+        sy, sp, sr = np.sin([yaw, pitch, roll])
+        body_rotation = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]]) @ np.array(
+            [[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]]) @ np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+        mount = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
+        for target_deg, error_deg in [(-176., 5.), (160., -19.), (179., 0.)]:
+            target = np.deg2rad(target_deg)
+            direction = mount.T @ body_rotation.T @ [np.cos(target), np.sin(target), 0.]
+            np.testing.assert_allclose(np.rad2deg(pad_heading(direction, mount, -q)),
+                                       [target_deg, error_deg], atol=1e-8)
+
     def test_body_to_pad_sign_at_quarter_turn(self):
         mount = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]])
         q = [np.sqrt(.5), 0, 0, np.sqrt(.5)]
@@ -50,22 +67,27 @@ class TestLanding(unittest.TestCase):
         self.assertTrue(node.mode.publish.call_args.args[0].velocity)
         status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
         node.land = now, False
-        node.camera.latest_with_sequence.return_value = (0, None)
+        node.camera.latest_pose_with_sequence.return_value = (0, None)
         node.tick()
+        self.assertTrue(np.isnan(node.trajectory.publish.call_args.args[0].yaw))
         for i in range(3):
             stamp = now + node.period * (i + 1)
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
-            node.camera.latest_with_sequence.return_value = i + 1, (stamp, np.array([0., -.4, 2.]))
+            pose = PadPose(np.array([0., -.4, 2.]), np.array([1., 0., 0.]))
+            node.camera.latest_pose_with_sequence.return_value = i + 1, (stamp, pose)
             with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
                 node.tick()
+            self.assertAlmostEqual(node.trajectory.publish.call_args.args[0].yaw, np.pi / 2)
         msg = node.trajectory.publish.call_args.args[0]
         self.assertTrue(np.isnan(msg.position).all())
         self.assertGreater(msg.velocity[0], 0)
         self.assertAlmostEqual(msg.velocity[2], .2)
+        self.assertTrue(np.isnan(msg.yawspeed))
         with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .309):
             node.tick()
         np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, msg.velocity)
+        self.assertEqual(node.trajectory.publish.call_args.args[0].yaw, msg.yaw)
         self.assertEqual(node.last_frame, stamp)
         with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .331):
             node.tick()
@@ -75,6 +97,9 @@ class TestLanding(unittest.TestCase):
         with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .531):
             node.tick()
         self.assertIsNone(node.last_frame)
+        self.assertEqual(node.trajectory.publish.call_args.args[0].yaw, msg.yaw)
+        node.restart()
+        self.assertTrue(np.isnan(node.pad_yaw))
         node.trajectory.publish.reset_mock()
         status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
         node.tick()
@@ -95,7 +120,7 @@ class TestLanding(unittest.TestCase):
             node.land = now, False
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
-            node.camera.latest_with_sequence.return_value = sequence, (stamp, pose)
+            node.camera.latest_pose_with_sequence.return_value = sequence, (stamp, None if pose is None else PadPose(pose, np.array([0., -1., 0.])))
             with patch("aruco_uav_landing.landing.monotonic", return_value=now):
                 node.tick()
             return node.command
@@ -147,8 +172,8 @@ class TestLanding(unittest.TestCase):
             node.velocities.append((stamp, np.zeros(2)))
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
             node.local_z.append((stamp, z))
-            frame = None if pose is None else (stamp, np.array(pose))
-            node.camera.latest_with_sequence.return_value = node.iteration + 1, frame
+            frame = None if pose is None else (stamp, PadPose(np.array(pose), np.array([-1., 0., 0.])))
+            node.camera.latest_pose_with_sequence.return_value = node.iteration + 1, frame
             with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
                 node.tick()
             return node.command
@@ -161,6 +186,7 @@ class TestLanding(unittest.TestCase):
         self.assertAlmostEqual(command[2], .2)
         # Pad was at local z = -0.75. Updated vehicle z implies 0.15 m clearance.
         np.testing.assert_allclose(observe(.65, None, -.90), [0, 0, .2])
+        self.assertAlmostEqual(node.trajectory.publish.call_args.args[0].yaw, -np.pi / 2)
         node.range_height = .2
         np.testing.assert_allclose(observe(.70, None, -.90), [0, 0, 0])
         node.range_height = .1

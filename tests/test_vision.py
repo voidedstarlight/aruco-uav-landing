@@ -196,7 +196,9 @@ class TestSquarePose(TestCase):
                 ([22, 20, 14], 14), ([21, 8], 8), ([20, 20, 23], 23)]:
             with self.subTest(ids=ids):
                 camera.detector.detectMarkers.return_value = ([pixels[i] for i in ids], np.array(ids), [])
-                np.testing.assert_allclose(camera.locate(image, 1.), pad, atol=1e-6)
+                pose = camera.locate_pose(image, 1.)
+                np.testing.assert_allclose(pose.centre_camera_m, pad, atol=1e-6)
+                np.testing.assert_allclose(pose.top_axis_camera, cv2.Rodrigues(rotation)[0][:, 1], atol=1e-6)
                 self.assertIn(f"target={expected} matches=1 outcome=accepted", camera.logger.info.call_args.args[0])
 
     def test_tilted_marker_translation(self):
