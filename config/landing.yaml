@@ -15,6 +15,12 @@
     nested_marker_id: 14
     nested_marker_length_m: 0.02032
 
+    # Viewed with ID 8 upright: 20 top-left, 21 top-right, 22 bottom-right,
+    # 23 bottom-left. All four prints have the same orientation as ID 8.
+    corner_markers_enabled: true
+    corner_marker_length_m: 0.02032
+    corner_marker_gap_m: 0.006  # Black edge to black edge along each board axis.
+
     # Nominal mount orientation. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     camera_offset_body_m: [-0.10, 0.0, 0.0]  # optical centre 10 cm aft in PX4 body coordinates

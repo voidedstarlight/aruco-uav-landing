@@ -176,6 +176,29 @@ class TestSquarePose(TestCase):
         np.testing.assert_allclose(camera.locate(image, 13.), translation, atol=1e-5)
         self.assertIn("attempts=8:rejected,14:accepted", camera.logger.info.call_args.args[0])
 
+    def test_corner_handoffs_return_id8_centre_on_a_tilted_board(self):
+        camera = self.make_camera(marker_length_m=.254, nested_marker_id=14, corner_markers_enabled=True)
+        self.addCleanup(camera.close)
+        rotation = np.array([2.7, .24, -.31])
+        pad = np.array([.012, -.019, .65])
+        # Independent layout measured in mm, with the marker axes upright.
+        centres = {8: (0, 0), 14: (0, 0), 20: (-143.16, 143.16), 21: (143.16, 143.16),
+                   22: (143.16, -143.16), 23: (-143.16, -143.16)}
+        pixels = {}
+        for marker, (x, y) in centres.items():
+            half = 127. if marker == 8 else 10.16
+            points = np.array([[x-half, y+half, 0], [x+half, y+half, 0],
+                               [x+half, y-half, 0], [x-half, y-half, 0]]) / 1000.
+            pixels[marker] = cv2.projectPoints(points, rotation, pad, camera.K, camera.D)[0]
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        camera.detector = MagicMock()
+        for ids, expected in [([i], i) for i in (20, 21, 22, 23)] + [
+                ([22, 20, 14], 14), ([21, 8], 8), ([20, 20, 23], 23)]:
+            with self.subTest(ids=ids):
+                camera.detector.detectMarkers.return_value = ([pixels[i] for i in ids], np.array(ids), [])
+                np.testing.assert_allclose(camera.locate(image, 1.), pad, atol=1e-6)
+                self.assertIn(f"target={expected} matches=1 outcome=accepted", camera.logger.info.call_args.args[0])
+
     def test_tilted_marker_translation(self):
         camera = self.make_camera()
         # Project the four decoded corners independently of the solver's model.
