@@ -9,6 +9,25 @@ from .debug import DebugFrameWriter
 from .timing import StageTimings
 
 
+def make_detector(backend):
+    if backend == "aruco2":
+        try:
+            import aruco2_bench
+        except ImportError as exc:
+            raise ImportError(
+                "aruco_detector=aruco2 requires the native aruco2_bench module and its "
+                f"shared libraries in the landing node's environment ({exc})"
+            ) from exc
+        aruco2_bench.set_threads(cv2.getNumThreads())
+        return aruco2_bench
+    if backend == "opencv":
+        params = cv2.aruco.DetectorParameters()
+        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        return cv2.aruco.ArucoDetector(dictionary, params)
+    raise ValueError(f"Unknown aruco_detector {backend!r}. Use 'aruco2' or 'opencv'.")
+
+
 class PadCamera:
     def __init__(self, param, fps, logger):
         self.fps = fps
@@ -37,10 +56,9 @@ class PadCamera:
             if not 0 <= inner < 50 or inner == self.marker or not np.isfinite(inner_side) or inner_side <= 0:
                 raise ValueError("Invalid nested marker ID or length")
             self.squares[inner] = self.square * (inner_side / side)
-        params = cv2.aruco.DetectorParameters()
-        params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
-        self.detector = cv2.aruco.ArucoDetector(dictionary, params)
+        backend = param("aruco_detector", "opencv")
+        self.detector = make_detector(backend)
+        logger.info(f"Marker detector={backend} dictionary=DICT_4X4_50 acquisition_hz={fps:g}")
         self.clahe = cv2.createCLAHE(2.0, (8, 8))
         self.lock = Lock()
         self.observation = None

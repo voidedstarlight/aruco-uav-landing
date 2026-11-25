@@ -10,6 +10,7 @@
     distortion_coefficients: [-0.30293668227523174, 0.12607882823991556, -0.0012718502355792405, -0.0007072856115344126, -0.01042430945015516]
     marker_length_m: 0.254  # Outer black square on the two-sheet nested print
     marker_id: 8  # DICT_4X4_50
+    aruco_detector: aruco2  # Standalone rmsalinas detector. Use opencv for the baseline.
 
     nested_marker_id: 14
     nested_marker_length_m: 0.02032
@@ -17,7 +18,7 @@
     # Nominal mount orientation. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     camera_offset_body_m: [-0.10, 0.0, 0.0]  # optical centre 10 cm aft in PX4 body coordinates
-    camera_fps: 5.0
+    camera_fps: 5.0  # Acquisition rate and nominal LMS sample rate. Control polls at least 4x as often.
     max_frame_age_s: 0.330  # Controller freshness limit, measured from the frame timestamp.
     exposure_us: 800.0
     max_reprojection_rms_px: 4.0

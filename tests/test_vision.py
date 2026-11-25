@@ -1,7 +1,8 @@
 from contextlib import nullcontext
+from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import MagicMock, patch
 
 import cv2
@@ -18,6 +19,26 @@ class TestSquarePose(TestCase):
         }
         params.update(overrides)
         return PadCamera(params.get, 5., MagicMock())
+
+    @skipUnless(find_spec("aruco2_bench"), "requires the native ArUco2 adapter")
+    def test_aruco2_detects_each_marker_at_its_metric_scale(self):
+        camera = self.make_camera(aruco_detector="aruco2", marker_length_m=.2,
+                                  nested_marker_id=14, nested_marker_length_m=.04)
+        self.addCleanup(camera.close)
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        for marker, width in ((8, 200), (14, 40)):
+            image = np.full((480, 640, 3), 255, np.uint8)
+            left, top = 320 - width // 2, 240 - width // 2
+            image[top:top + width, left:left + width] = (
+                cv2.aruco.generateImageMarker(dictionary, marker, width)[:, :, None])
+            with self.subTest(marker=marker):
+                np.testing.assert_allclose(camera.locate(image), [0, 0, .6], atol=.025)
+        self.assertIsNone(camera.locate(np.full_like(image, 255)))
+
+    def test_requested_aruco2_requires_its_native_module(self):
+        with patch.dict("sys.modules", aruco2_bench=None):
+            with self.assertRaisesRegex(ImportError, "aruco_detector=aruco2"):
+                self.make_camera(aruco_detector="aruco2")
 
     def test_rejection_images_match_logged_frame_and_original_pixels(self):
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)

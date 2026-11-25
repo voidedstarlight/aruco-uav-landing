@@ -1,4 +1,4 @@
-// Python adapter for the upstream rmsalinas/aruco2 detector used on the bench Pi.
+// Python adapter for the upstream rmsalinas/aruco2 detector.
 // Only image bytes, marker IDs and pixel coordinates cross the OpenCV ABI boundary.
 #include <opencv2/objdetect/aruco2.hpp>
 #include <pybind11/numpy.h>
@@ -10,7 +10,12 @@ py::tuple detect_markers(py::array_t<unsigned char, py::array::c_style> image) {
     if (image.ndim() != 2)
         throw py::value_error("Expected a contiguous grayscale image");
     cv::Mat gray(image.shape(0), image.shape(1), CV_8UC1, image.mutable_data());
-    auto markers = cv::aruco2::detectFiducialMarkers(gray, cv::aruco2::DICT_4X4_50);
+    std::vector<cv::aruco2::FiducialMarker> markers;
+    {
+        // Keep the ROS executor runnable while the camera worker is in native code.
+        py::gil_scoped_release release;
+        markers = cv::aruco2::detectFiducialMarkers(gray, cv::aruco2::DICT_4X4_50);
+    }
     py::list corners;
     if (markers.empty())
         return py::make_tuple(corners, py::none(), py::list());

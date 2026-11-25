@@ -48,6 +48,43 @@ class TestModel(unittest.TestCase):
         self.assertEqual(self.sent[-1][1], 0.)
         self.assertIsNone(self.model.pending)
 
+    def test_variable_mu_uses_only_consecutive_aligned_feedback(self):
+        self.model = LandingModel(initial_prior(), .1, .04, mu_max=.06)
+        for k in range(3):
+            self.step(k, 0.)
+        feature = np.zeros(17)
+        feature[-1] = 1.
+
+        def feedback(k, speed):
+            self.model.pending = feature, np.zeros(4)
+            self.step(k, 0., speed)
+            return self.model.last_mu
+
+        self.assertEqual(feedback(3, .5), .04)
+        self.assertAlmostEqual(feedback(4, .1), .048)
+        self.assertEqual(feedback(5, -.5), .04)
+        before = self.model.weights.copy()
+        self.assertEqual(feedback(6, -.5), .06)
+        self.assertAlmostEqual(self.model.weights[2, -1] - before[2, -1], -.06/1.001)
+        self.step(8, 0., -.5)  # A gap invalidates the preceding one-step prediction.
+        self.assertIsNone(self.model.last_mu)
+        self.assertEqual(feedback(9, -.5), .04)
+        self.model.record_hold()
+        self.assertIsNone(self.model.previous_error)
+        self.model.reset()
+        self.assertIsNone(self.model.last_mu)
+
+    def test_parameter_bounds_and_frozen_prior(self):
+        for kwargs in (dict(mu_max=.03), dict(mu_max=2.), dict(mu_max=np.nan),
+                       dict(command_regularization=0.), dict(approach_time_s=np.inf)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                LandingModel(initial_prior(), .1, .04, **kwargs)
+        self.model = LandingModel(initial_prior(), .1, 0., mu_max=.04)
+        for k in range(8):
+            self.step(k, .01*k, .1)
+        self.assertEqual(self.model.last_mu, 0.)
+        np.testing.assert_array_equal(self.model.weights, self.model.initial)
+
     def test_outside_radial_gate_guides_without_descent(self):
         for k in range(3):
             self.model.step(k * .1, np.array([.3, .3]), np.zeros(2), self.publish)

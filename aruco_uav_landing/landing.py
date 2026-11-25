@@ -63,7 +63,10 @@ class LandingNode(Node):
         if len(values) != 68:
             raise ValueError("initial_weights must contain four consecutive rows of 17 values")
         weights = np.asarray(values).reshape(4, 17)
-        self.model = LandingModel(weights, self.period, param("nlms_mu", 0.04))
+        mu = param("nlms_mu", 0.04)
+        self.model = LandingModel(weights, self.period, mu, mu_max=param("nlms_mu_max", mu),
+                                  command_regularization=param("xy_command_regularization", 0.05),
+                                  approach_time_s=param("xy_approach_time_s", 1.5))
         self.mount = np.array(param("camera_to_body", [0., -1., 0., 1., 0., 0., 0., 0., 1.])).reshape(3, 3)
         self.lever = np.array(param("camera_offset_body_m", [0., 0., 0.]))
         if (not np.allclose(self.mount.T @ self.mount, np.eye(3))
@@ -399,6 +402,8 @@ class LandingNode(Node):
                 report("warmup", details)
             else:
                 prediction = self.model.pending[1] * self.model.yscale
+                if self.model.last_mu is not None:
+                    details += f" nlms_mu_used={self.model.last_mu:.6g}"
                 report("update", details + f" predicted_delta_ne_m={prediction[:2].tolist()}"
                        f" predicted_velocity_ne_mps={prediction[2:].tolist()}")
         except (ModelMismatch, np.linalg.LinAlgError) as exc:

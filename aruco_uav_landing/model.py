@@ -18,16 +18,24 @@ class ModelMismatch(ValueError):
 
 
 class LandingModel:
-    def __init__(self, initial, period, mu):
+    def __init__(self, initial, period, mu, *, mu_max=None,
+                 command_regularization=0.05, approach_time_s=1.5):
         self.initial = np.array(initial, dtype=float, copy=True)
         if self.initial.shape != (4, 17) or not np.isfinite(self.initial).all():
             raise ValueError("Expected a finite normalized 4-by-17 initial weight matrix")
         if np.linalg.matrix_rank(self.initial[:, 10:12]) < 2:
             raise ValueError("Initial model needs independent X and Y command responses")
-        if not np.isfinite(period) or period <= 0 or not 0 <= mu < 2:
-            raise ValueError("Expected a positive sample period and 0 <= nlms_mu < 2")
+        mu_max = mu if mu_max is None else mu_max
+        if not np.isfinite(period) or period <= 0 or not 0 <= mu <= mu_max < 2:
+            raise ValueError("Expected a positive sample period and 0 <= nlms_mu <= nlms_mu_max < 2")
+        if not np.isfinite([command_regularization, approach_time_s]).all() or min(
+                command_regularization, approach_time_s) <= 0:
+            raise ValueError("XY command regularization and approach time must be finite and positive")
         self.prior_response_inverse = np.linalg.pinv(self.initial[:, 10:12])
         self.period, self.mu = period, mu
+        self.mu_max = mu_max
+        self.command_regularization = command_regularization
+        self.approach_time_s = approach_time_s
         self.xscale = np.repeat([0.5, 0.5 * period, 0.5, 1.0], [6, 4, 6, 1])
         self.yscale = np.repeat([0.5 * period, 0.5], 2)
         self.reset()
@@ -37,10 +45,12 @@ class LandingModel:
         self.states = deque(maxlen=2)
         self.commands = deque(maxlen=2)
         self.pending = None
+        self.previous_error = self.last_mu = None
 
     def record_hold(self):
         """A zero setpoint interrupted the pending one-step prediction."""
         self.pending = None
+        self.previous_error = self.last_mu = None
         self.commands.appendleft(np.zeros(2))
 
     def step(self, stamp, position, velocity, publish, *, skipped_frame=False):
@@ -61,6 +71,7 @@ class LandingModel:
                     self.commands.appendleft(self.commands[0])
                 self.pending = None
 
+        self.last_mu = None
         if self.pending is not None:
             features, prediction = self.pending
             displacement = (position - self.states[0][1]) * (self.period / dt)
@@ -68,7 +79,15 @@ class LandingModel:
             error = measured / self.yscale - prediction
             if not np.isfinite(error).all() or np.linalg.norm(error) > 2.0:
                 raise ModelMismatch("Normalized prediction residual exceeds model limit")
-            self.weights += self.mu * np.outer(error, features) / (0.001 + features @ features)
+            # Only consecutive, aligned normalized prediction errors increase the step.
+            mu = self.mu
+            if self.previous_error is not None and self.mu_max > self.mu:
+                alignment = max(0., float(error @ self.previous_error))
+                mu = min(self.mu_max, self.mu * (1. + alignment))
+            self.weights += mu * np.outer(error, features) / (0.001 + features @ features)
+            self.previous_error, self.last_mu = error, mu
+        else:
+            self.previous_error = None
 
         ready = len(self.states) == 2
         command = np.zeros(2)
@@ -87,13 +106,13 @@ class LandingModel:
             if np.linalg.eigvalsh((relative + relative.T) / 2)[0] < 0.1:
                 raise ModelMismatch("Horizontal command response below 10% of prior")
             distance = np.linalg.norm(position)
-            speed = min(0.5, np.sqrt(0.6 * distance), distance / 1.5)
+            speed = min(0.5, np.sqrt(0.6 * distance), distance / self.approach_time_s)
             reference = -position * (speed / distance) if distance else np.zeros(2)
             desired = np.r_[self.period * reference, reference] / self.yscale
-            system = gain.T @ gain + 0.05 * np.eye(2)
+            system = gain.T @ gain + self.command_regularization * np.eye(2)
             if not np.isfinite(system).all() or np.linalg.cond(system) > 1e8:
                 raise ModelMismatch("Ill-conditioned command solve")
-            rhs = gain.T @ (desired - self.weights @ features) + 0.05 * last
+            rhs = gain.T @ (desired - self.weights @ features) + self.command_regularization * last
             raw = np.linalg.solve(system, rhs)
             command = last + bounded(bounded(raw, 0.5) - last, 0.5 * dt)
             if not np.isfinite(command).all():

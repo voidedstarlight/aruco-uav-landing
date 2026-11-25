@@ -152,13 +152,11 @@ def main():
         parser.error("Marker side lengths must be positive and finite")
     params = yaml.safe_load(args.config.read_text())["/**"]["ros__parameters"]
     params["marker_length_m"] = sizes[8]
-    camera = PadCamera(params.get, params["camera_fps"], logging.getLogger(__name__))
+    params["aruco_detector"] = "aruco2"
     try:
-        import aruco2_bench
+        camera = PadCamera(params.get, params["camera_fps"], logging.getLogger(__name__))
     except ImportError as exc:
-        parser.exit(1, f"Cannot load the Pi's native ArUco2 bench module: {exc}\n")
-    aruco2_bench.set_threads(cv2.getNumThreads())
-    camera.detector = aruco2_bench
+        parser.exit(1, f"{exc}\n")
     squares = {marker: camera.square * (side / sizes[8]) for marker, side in sizes.items()}
     stats = {marker: Coverage() for marker in sizes}
     try:

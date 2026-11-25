@@ -44,7 +44,10 @@ def stats(values):
 def measure(node, params, fps, seconds):
     period = 1 / fps
     pose = PadCamera(params.get, fps, node.get_logger())
-    model = LandingModel(np.reshape(params["initial_weights"], (4, 17)), period, params["nlms_mu"])
+    model = LandingModel(np.reshape(params["initial_weights"], (4, 17)), period, params["nlms_mu"],
+                         mu_max=params.get("nlms_mu_max"),
+                         command_regularization=params.get("xy_command_regularization", 0.05),
+                         approach_time_s=params.get("xy_approach_time_s", 1.5))
     mount = np.reshape(params["camera_to_body"], (3, 3))
     lever = np.asarray(params["camera_offset_body_m"])
     zero_v = np.zeros(2)
