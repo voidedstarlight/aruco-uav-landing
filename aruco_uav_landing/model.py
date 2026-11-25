@@ -18,8 +18,17 @@ class ModelMismatch(ValueError):
 
 
 class LandingModel:
-    def __init__(self, initial, period, mu, *, mu_max=None,
+    def __init__(self, initial, period, mu, *, mu_max=None, prediction_steps=0,
                  command_regularization=0.05, approach_time_s=1.5):
+        if type(prediction_steps) is not int or prediction_steps < 0:
+            raise ValueError("prediction_steps must be a nonnegative integer")
+        self.prediction_steps = prediction_steps
+        if prediction_steps:
+            try:
+                from .predictor import first_command
+            except ImportError as exc:
+                raise ImportError("Positive prediction_steps requires Clarabel and SciPy") from exc
+            self.predict_command = first_command
         self.initial = np.array(initial, dtype=float, copy=True)
         if self.initial.shape != (4, 17) or not np.isfinite(self.initial).all():
             raise ValueError("Expected a finite normalized 4-by-17 initial weight matrix")
@@ -99,22 +108,25 @@ class LandingModel:
             previous_displacement = (p1 - p2) * (self.period / (t1 - t2))
             features = np.r_[velocity, v1, v2, (position - p1) * (self.period / dt), previous_displacement,
                              command, last, previous, 1.0] / self.xscale
-            gain = self.weights[:, 10:12] / self.xscale[10:12]
             # Compare each direction to the configured prior before regularization
             # can hide a collapsed or reversed response. Identity at startup.
             relative = self.prior_response_inverse @ self.weights[:, 10:12]
             if np.linalg.eigvalsh((relative + relative.T) / 2)[0] < 0.1:
                 raise ModelMismatch("Horizontal command response below 10% of prior")
             distance = np.linalg.norm(position)
-            speed = min(0.5, np.sqrt(0.6 * distance), distance / self.approach_time_s)
-            reference = -position * (speed / distance) if distance else np.zeros(2)
-            desired = np.r_[self.period * reference, reference] / self.yscale
-            system = gain.T @ gain + self.command_regularization * np.eye(2)
-            if not np.isfinite(system).all() or np.linalg.cond(system) > 1e8:
-                raise ModelMismatch("Ill-conditioned command solve")
-            rhs = gain.T @ (desired - self.weights @ features) + self.command_regularization * last
-            raw = np.linalg.solve(system, rhs)
-            command = last + bounded(bounded(raw, 0.5) - last, 0.5 * dt)
+            if self.prediction_steps:
+                command = self.predict_command(self, features, position, last, dt)
+            else:
+                gain = self.weights[:, 10:12] / self.xscale[10:12]
+                speed = min(0.5, np.sqrt(0.6 * distance), distance / self.approach_time_s)
+                reference = -position * (speed / distance) if distance else np.zeros(2)
+                desired = np.r_[self.period * reference, reference] / self.yscale
+                system = gain.T @ gain + self.command_regularization * np.eye(2)
+                if not np.isfinite(system).all() or np.linalg.cond(system) > 1e8:
+                    raise ModelMismatch("Ill-conditioned command solve")
+                rhs = gain.T @ (desired - self.weights @ features) + self.command_regularization * last
+                raw = np.linalg.solve(system, rhs)
+                command = last + bounded(bounded(raw, 0.5) - last, 0.5 * dt)
             if not np.isfinite(command).all():
                 raise ModelMismatch("Nonfinite command")
             features[10:12] = command / self.xscale[10:12]

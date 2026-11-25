@@ -65,6 +65,7 @@ class LandingNode(Node):
         weights = np.asarray(values).reshape(4, 17)
         mu = param("nlms_mu", 0.04)
         self.model = LandingModel(weights, self.period, mu, mu_max=param("nlms_mu_max", mu),
+                                  prediction_steps=param("prediction_steps", 0),
                                   command_regularization=param("xy_command_regularization", 0.05),
                                   approach_time_s=param("xy_approach_time_s", 1.5))
         self.mount = np.array(param("camera_to_body", [0., -1., 0., 1., 0., 0., 0., 0., 1.])).reshape(3, 3)

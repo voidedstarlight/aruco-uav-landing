@@ -17,6 +17,7 @@ setup(
         (os.path.join("share", package_name, "config"), glob("config/*.yaml")),
     ],
     install_requires=["setuptools", "pypylon"],
+    extras_require={"predictor": ["clarabel>=0.11", "scipy"]},
     zip_safe=True,
     description="Autonomous UAV landing with ArUco",
     license="MIT",

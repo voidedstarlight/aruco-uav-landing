@@ -46,6 +46,7 @@ def measure(node, params, fps, seconds):
     pose = PadCamera(params.get, fps, node.get_logger())
     model = LandingModel(np.reshape(params["initial_weights"], (4, 17)), period, params["nlms_mu"],
                          mu_max=params.get("nlms_mu_max"),
+                         prediction_steps=params.get("prediction_steps", 0),
                          command_regularization=params.get("xy_command_regularization", 0.05),
                          approach_time_s=params.get("xy_approach_time_s", 1.5))
     mount = np.reshape(params["camera_to_body"], (3, 3))
