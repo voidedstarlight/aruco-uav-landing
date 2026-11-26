@@ -9,7 +9,7 @@ def bounded(vector, limit):
     return vector * (limit / length) if length > limit else vector
 
 
-DESCENT_RATE = 0.20
+DESCENT_RATE = 0.10
 DESCENT_RADIUS = 0.40
 
 
