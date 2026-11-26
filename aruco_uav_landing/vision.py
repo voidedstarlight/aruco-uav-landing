@@ -79,7 +79,7 @@ class PadCamera:
         backend = param("aruco_detector", "opencv")
         self.detector = make_detector(backend)
         logger.info(f"Marker detector={backend} dictionary=DICT_4X4_50 acquisition_hz={fps:g}")
-        self.clahe = cv2.createCLAHE(2.0, (8, 8))
+        self.clahe = cv2.createCLAHE(1.0, (8, 8))
         self.lock = Lock()
         self.observation = None
         self.sequence = 0
