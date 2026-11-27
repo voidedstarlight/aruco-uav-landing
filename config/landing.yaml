@@ -23,10 +23,10 @@
 
     # Nominal mount orientation. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-    camera_offset_body_m: [-0.10, 0.0, 0.0]  # PX4 body frame: 10 cm aft, 3.62 cm right (from mean landing error)
+    camera_offset_body_m: [-0.10, 0.0, -0.11]  # FRD: 10 cm aft and 11 cm above the gear-contact plane.
     camera_fps: 8.0
-    # Heights use the PX4 distance-to-ground or the aircraft-to-pad vertical
-    # separation, measured from the vehicle reference point (not the gear).
+    # Heights use valid PX4 distance-to-ground, otherwise the vision height
+    # from the configured reference point at the gear-contact plane.
     xy_taper_start_height_m: 1.0       # 0.50 m/s XY command ceiling here and above.
     xy_taper_min_speed_mps: 0.05       # Approach ceiling at/below terminal_height_m.
     px4_land_handoff_enabled: false       # Set false to finish the descent in Offboard.
