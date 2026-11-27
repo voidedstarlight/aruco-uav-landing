@@ -15,7 +15,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
-from .model import DESCENT_RADIUS, MAX_XY_SPEED, LandingModel, ModelMismatch
+from .model import DESCENT_RADIUS, DESCENT_RATE, MAX_XY_SPEED, LandingModel, ModelMismatch
 from .timing import StageTimings
 from .vision import PadCamera
 
@@ -95,6 +95,7 @@ class LandingNode(Node):
         if not np.isfinite(fps) or fps <= 0:
             raise ValueError("camera_fps must be positive")
         self.period = 1 / fps
+        self.px4_land_handoff_enabled = param("px4_land_handoff_enabled", True)
         self.terminal_height = param("terminal_height_m", 0.20)
         self.taper_start = param("xy_taper_start_height_m", 1.0)
         self.taper_floor = param("xy_taper_min_speed_mps", 0.05)
@@ -175,8 +176,7 @@ class LandingNode(Node):
         with self.output_lock:
             self.cached_command = None
         self.model.reset()
-        # A pending Land request stays latched across estimator resets. The
-        # node keeps holding until PX4 takes over or the pilot exits Offboard.
+        # Terminal entry stays latched across estimator resets until Offboard exit.
         if not self.terminal:
             self.descent_start = None
         self.low_since = self.last_request = None
@@ -211,7 +211,7 @@ class LandingNode(Node):
             with self.output_lock:
                 self.status = stamp, msg
             if not armed_offboard(msg):
-                if self.terminal:
+                if self.land_request_at is not None:
                     if msg.nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_LAND:
                         self.get_logger().info("PX4 Land confirmed by VehicleStatus")
                     elif msg.nav_state == VehicleStatus.NAVIGATION_STATE_DESCEND:
@@ -565,6 +565,10 @@ class LandingNode(Node):
         sequence, frame = self.camera.latest_pose_with_sequence()
         timing.mark("camera_read")
         if self.terminal:
+            if not self.px4_land_handoff_enabled:
+                stage_command(ZERO_VELOCITY[:2], DESCENT_RATE)
+                report("terminal_descent", self.terminal_measurements(now, frame))
+                return
             stage_command(ZERO_VELOCITY[:2], 0.)
             if not self.land_request_timed_out and now - self.land_request_at >= LAND_CONFIRM_TIMEOUT_S:
                 self.land_request_timed_out = True
@@ -661,14 +665,20 @@ class LandingNode(Node):
                 if request_time >= input_deadline:
                     return hold_for_frame("stale_land_handoff_inputs")
                 self.terminal = True
-                self.land_request_at = request_time
-                # Drop any queued approach command before giving PX4 ownership.
+                # Drop any queued lateral approach command at terminal entry.
                 with self.output_lock:
                     self.cached_command = None
-                stage_command(ZERO_VELOCITY[:2], 0.)
-                self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND, current_position=True)
-                timing.mark("land_request")
-                report("land_request", f" height_m={approach_height:.3f} source={approach_source}"
+                if self.px4_land_handoff_enabled:
+                    self.land_request_at = request_time
+                    stage_command(ZERO_VELOCITY[:2], 0.)
+                    self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND, current_position=True)
+                    timing.mark("land_request")
+                    action = "land_request"
+                else:
+                    self.descent_start = request_time
+                    stage_command(ZERO_VELOCITY[:2], DESCENT_RATE)
+                    action = "terminal_descent"
+                report(action, f" height_m={approach_height:.3f} source={approach_source}"
                        + self.terminal_measurements(now, frame))
                 return
             self.model.step(stamp, position, velocity, stage_model_command, skipped_frame=elapsed_frames == 2,

@@ -41,10 +41,11 @@ class TestLanding(unittest.TestCase):
         np.testing.assert_allclose(pad_relative_position([0, -1, 2], mount, [0, 0, 0], q),
                                    [0, -1], atol=1e-12)
 
-    def make_node(self):
+    def make_node(self, **overrides):
         rclpy.init()
         self.addCleanup(rclpy.shutdown)
         params = [Parameter("initial_weights", value=initial_prior().ravel().tolist())]
+        params.extend(Parameter(name, value=value) for name, value in overrides.items())
         original = rclpy.node.Node.__init__
         def node_init(node, name):
             original(node, name, parameter_overrides=params)
@@ -167,6 +168,34 @@ class TestLanding(unittest.TestCase):
         np.testing.assert_allclose(node.command, [.04, .03, 0.])
         np.testing.assert_allclose(node.model.commands[0], node.command[:2])
         self.assertFalse(node.terminal)
+
+    def test_disabled_land_handoff_finishes_terminal_descent_in_offboard(self):
+        node = self.make_node(px4_land_handoff_enabled=False)
+        start = monotonic()
+        status = VehicleStatus(arming_state=VehicleStatus.ARMING_STATE_ARMED,
+                               nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        pose = PadPose(np.array([.02, 0., .15]), np.array([1., 0., 0.]))
+        node.active = True
+
+        def cycle(sequence, observation):
+            stamp = start + sequence * node.period
+            node.status, node.land = (stamp, status), (stamp, False)
+            node.velocities.append((stamp, np.zeros(2)))
+            node.attitudes.append((stamp, [1., 0., 0., 0.]))
+            node.camera.latest_pose_with_sequence.return_value = sequence, (stamp, observation)
+            with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
+                node.tick()
+                node.publish_output()
+            return node.trajectory.publish.call_args.args[0].velocity
+
+        np.testing.assert_array_equal(cycle(1, pose), [0., 0., 0.])
+        self.assertFalse(node.terminal)
+        for sequence in (2, 3, 4):
+            cycle(sequence, pose)
+        self.assertTrue(node.terminal)
+        self.assertIsNotNone(node.descent_start)
+        np.testing.assert_allclose(cycle(5, None), [0., 0., DESCENT_RATE])
+        node.command_pub.publish.assert_not_called()
 
     def test_landing_rejection_climbs_one_metre_then_requires_a_new_pose(self):
         node = self.make_node()

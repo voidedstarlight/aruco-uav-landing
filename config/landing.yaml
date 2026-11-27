@@ -29,7 +29,8 @@
     # separation, measured from the vehicle reference point (not the gear).
     xy_taper_start_height_m: 1.0       # 0.50 m/s XY command ceiling here and above.
     xy_taper_min_speed_mps: 0.05       # Approach ceiling at/below terminal_height_m.
-    terminal_height_m: 0.20             # Maximum height for the PX4 Land request.
+    px4_land_handoff_enabled: false       # Set false to finish the descent in Offboard.
+    terminal_height_m: 0.20             # Maximum height for terminal entry.
     terminal_entry_radius_m: 0.05       # Horizontal distance from the pad centre.
     terminal_entry_max_speed_mps: 0.05 # Measured horizontal speed at handoff.
     terminal_entry_dwell_s: 0.40        # All gates must pass on consecutive fresh poses.
