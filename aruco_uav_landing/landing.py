@@ -85,7 +85,8 @@ class LandingNode(Node):
         super().__init__("lms_landing")
 
         def param(name, default):
-            return self.declare_parameter(name, default, ParameterDescriptor(read_only=True)).value
+            descriptor = ParameterDescriptor(read_only=True, dynamic_typing=name == "gain_db")
+            return self.declare_parameter(name, default, descriptor).value
 
         fps = param("camera_fps", 5.)
         if not np.isfinite(fps) or fps <= 0:

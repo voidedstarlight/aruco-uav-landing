@@ -40,6 +40,10 @@ class PadCamera:
         self.serial = param("camera_serial", "")
         self.roi_offset = param("camera_roi_offset_px", [-1, -1])
         self.exposure = param("exposure_us", 800.0)
+        self.gain_db = param("gain_db", -1.)
+        if (type(self.gain_db) not in (int, float) or not np.isfinite(self.gain_db)
+                or (self.gain_db < 0 and self.gain_db != -1)):
+            raise ValueError("gain_db must be -1 for continuous auto gain or a nonnegative gain in dB")
 
         self.size = (param("image_width_px", 1920), param("image_height_px", 1200))
         self.K = np.array(param("camera_matrix", [0.] * 9)).reshape(3, 3)
@@ -98,9 +102,13 @@ class PadCamera:
         cam.ExposureTime.SetValue(self.exposure)
         cam.AcquisitionFrameRateEnable.SetValue(True)
         cam.AcquisitionFrameRate.SetValue(self.fps)
-        cam.AutoFunctionROISelector.SetValue("ROI1")
-        cam.AutoFunctionROIUseBrightness.SetValue(True)
-        cam.GainAuto.SetValue("Continuous")
+        if self.gain_db == -1:
+            cam.AutoFunctionROISelector.SetValue("ROI1")
+            cam.AutoFunctionROIUseBrightness.SetValue(True)
+            cam.GainAuto.SetValue("Continuous")
+        else:
+            cam.GainAuto.SetValue("Off")
+            cam.Gain.SetValue(float(self.gain_db))
 
     def configured_device(self):
         factory = pylon.TlFactory.GetInstance()
