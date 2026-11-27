@@ -38,7 +38,7 @@
     reject_radius_m: 0.20               # Horizontal distance from the pad centre.
     retry_climb_m: 1.0                   # Climb relative to local altitude before restarting.
     max_frame_age_s: 0.330  # Controller freshness limit, measured from the frame timestamp.
-    exposure_us: 300.0
+    exposure_us: 4000.0
     gain_db: 0  # Continuous auto gain. Use a nonnegative dB value for fixed gain.
     max_reprojection_rms_px: 4.0
     rejected_frame_dir: "~/debug_frames/rejected"
