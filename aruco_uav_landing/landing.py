@@ -15,7 +15,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
-from .model import DESCENT_RADIUS, DESCENT_RATE, MAX_XY_SPEED, LandingModel, ModelMismatch
+from .model import DESCENT_RADIUS, MAX_XY_SPEED, LandingModel, ModelMismatch
 from .timing import StageTimings
 from .vision import PadCamera
 
@@ -23,7 +23,9 @@ OUTPUT_PERIOD_S = 0.05
 COMMAND_TIMEOUT_S = 0.20
 STATUS_TIMEOUT_S = 1.5
 VELOCITY_TIMEOUT_S = 0.35
+LAND_CONFIRM_TIMEOUT_S = 1.0
 ZERO_VELOCITY = (0., 0., 0.)
+PX4_LANDING_MODES = (VehicleStatus.NAVIGATION_STATE_AUTO_LAND, VehicleStatus.NAVIGATION_STATE_DESCEND)
 
 
 def topic(path, message):
@@ -92,12 +94,14 @@ class LandingNode(Node):
         self.terminal_height = param("terminal_height_m", 0.20)
         self.taper_start = param("xy_taper_start_height_m", 1.0)
         self.taper_floor = param("xy_taper_min_speed_mps", 0.05)
-        self.terminal_radius = param("terminal_entry_radius_m", 0.10)
-        self.terminal_speed = param("terminal_entry_max_speed_mps", 0.08)
+        self.terminal_radius = param("terminal_entry_radius_m", 0.05)
+        self.terminal_speed = param("terminal_entry_max_speed_mps", 0.05)
+        self.terminal_dwell = param("terminal_entry_dwell_s", 0.40)
         if not (0 < self.terminal_height < self.taper_start < np.inf
                 and 0 < self.taper_floor <= MAX_XY_SPEED
                 and 0 < self.terminal_radius <= DESCENT_RADIUS
-                and 0 < self.terminal_speed <= MAX_XY_SPEED):
+                and 0 < self.terminal_speed <= MAX_XY_SPEED
+                and 0 < self.terminal_dwell < np.inf):
             raise ValueError("Invalid approach taper or terminal entry parameters")
         self.max_frame_age = param("max_frame_age_s", 0.330)
         if not np.isfinite(self.max_frame_age) or self.max_frame_age <= 0:
@@ -123,7 +127,6 @@ class LandingNode(Node):
         self.trajectory = self.create_publisher(TrajectorySetpoint, topic("in/trajectory_setpoint", TrajectorySetpoint), 1)
         self.command_pub = self.create_publisher(VehicleCommand, topic("in/vehicle_command", VehicleCommand), 1)
         self.status = self.land = None
-        self.local_z = deque(maxlen=128)
         self.range_height = None
         self.velocities = deque(maxlen=128)
         self.velocity_down = nan
@@ -132,6 +135,8 @@ class LandingNode(Node):
         self.seen = {}
         self.active = self.fault = False
         self.terminal = False
+        self.land_request_at = None
+        self.land_request_timed_out = False
         self.iteration = 0
         self.output_lock = Lock()
         self.cached_command = None
@@ -156,12 +161,12 @@ class LandingNode(Node):
         with self.output_lock:
             self.cached_command = None
         self.model.reset()
-        # The terminal latch belongs to the armed Offboard session. Sensor and
-        # model resets must not re-enable XY or lose the disarm entry timestamp.
+        # A pending Land request stays latched across estimator resets. The
+        # node keeps holding until PX4 takes over or the pilot exits Offboard.
         if not self.terminal:
             self.descent_start = None
         self.low_since = self.last_request = None
-        self.pad_z = None
+        self.handoff_since = None
         self.last_pad_measurement = None  # (exposure time, signed aircraft XY on pad, pad heading)
         self.accept_after = monotonic() if accept_after is None else accept_after
         self.last_frame = None
@@ -192,7 +197,16 @@ class LandingNode(Node):
             with self.output_lock:
                 self.status = stamp, msg
             if not armed_offboard(msg):
+                if self.terminal:
+                    if msg.nav_state == VehicleStatus.NAVIGATION_STATE_AUTO_LAND:
+                        self.get_logger().info("PX4 Land confirmed by VehicleStatus")
+                    elif msg.nav_state == VehicleStatus.NAVIGATION_STATE_DESCEND:
+                        self.get_logger().warning("PX4 switched to Descend after the Land request")
+                    else:
+                        self.get_logger().info(f"Land request ended with Offboard exit nav_state={msg.nav_state}")
                 self.terminal = False
+                self.land_request_at = None
+                self.land_request_timed_out = False
             if not armed_offboard(msg) or msg.failsafe:
                 self.fault = False
             if gap or not armed_offboard(msg) or msg.failsafe:
@@ -238,13 +252,6 @@ class LandingNode(Node):
         if stamp is None:
             return
         self.velocity_down = msg.vz
-        if self.local_z and self.local_z[-1][0] < self.accept_after:
-            self.local_z.clear()
-        if msg.z_valid and np.isfinite(msg.z):
-            self.local_z.append((stamp, msg.z))
-        else:
-            self.local_z.clear()
-            self.pad_z = None
         self.range_height = (msg.dist_bottom if msg.dist_bottom_valid and
                              np.isfinite(msg.dist_bottom) and msg.dist_bottom >= 0 else None)
         if self.descent_start is None or stamp <= self.descent_start or abs(msg.vz) > 0.05:
@@ -303,6 +310,9 @@ class LandingNode(Node):
                 cached = None
             if not telemetry_fresh:
                 return
+            if (status[1].arming_state == VehicleStatus.ARMING_STATE_ARMED
+                    and status[1].nav_state in PX4_LANDING_MODES):
+                return
 
             timestamp = self.get_clock().now().nanoseconds // 1000
             mode = OffboardControlMode()
@@ -327,6 +337,20 @@ class LandingNode(Node):
         msg.yawspeed = nan
         self.trajectory.publish(msg)
 
+    def send_vehicle_command(self, command, *, param1=0., current_position=False):
+        status = self.status[1]
+        cmd = VehicleCommand()
+        cmd.timestamp = self.get_clock().now().nanoseconds // 1000
+        cmd.command = command
+        cmd.param1 = param1
+        if current_position:
+            cmd.param4 = cmd.param5 = cmd.param6 = cmd.param7 = nan
+        cmd.target_system = cmd.source_system = status.system_id
+        cmd.target_component = status.component_id
+        cmd.source_component = 191
+        cmd.from_external = True
+        self.command_pub.publish(cmd)
+
     def request_disarm(self, now):
         if (self.descent_start is None or self.land[0] <= self.descent_start
                 or self.low_since is None or self.velocities[-1][0] - self.low_since < 0.5):
@@ -334,16 +358,7 @@ class LandingNode(Node):
         if self.last_request is not None and (now - self.last_request < 1.
                                              or self.status[0] <= self.last_request):
             return
-        status = self.status[1]
-        cmd = VehicleCommand()
-        cmd.timestamp = self.get_clock().now().nanoseconds // 1000
-        cmd.command = VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM
-        cmd.param1 = 0.0
-        cmd.target_system = cmd.source_system = status.system_id
-        cmd.target_component = status.component_id
-        cmd.source_component = 191
-        cmd.from_external = True
-        self.command_pub.publish(cmd)
+        self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM)
         self.last_request = now
         self.get_logger().info("Touchdown confirmed, requesting normal disarm")
 
@@ -403,6 +418,7 @@ class LandingNode(Node):
             self.output_interrupted = False
         if interrupted:
             self.command = list(ZERO_VELOCITY)
+            self.handoff_since = None
             if not self.terminal and not self.frame_hold:
                 self.model.record_hold()
                 self.frame_hold = True
@@ -456,6 +472,7 @@ class LandingNode(Node):
             timing.mark("activate")
 
         def hold(reason, *, preserve_model=False):
+            self.handoff_since = None
             if not preserve_model and (self.last_frame is not None or self.descent_start is not None):
                 self.restart(keep_heading=True)
                 timing.mark("reset")
@@ -480,33 +497,18 @@ class LandingNode(Node):
             dwell = 0. if self.low_since is None else self.velocities[-1][0] - self.low_since
             report("landed", f" low_vz_dwell_s={dwell:.3f}")
             return
-        height = self.range_height
-        height_source = "dist_bottom"
-        if height is None and self.pad_z is not None and self.local_z:
-            height = self.pad_z - self.local_z[-1][1]
-            height_source = "pad_relative_local_z"
         timing.mark("flight_check")
-
-        def terminal_command(height, height_source, frame):
-            entry = not self.terminal
-            self.terminal = True
-            stage_command(ZERO_VELOCITY[:2], DESCENT_RATE)
-            measurements = self.terminal_measurements(now, frame)
-            report("terminal_descent", f" height_m={height if height is not None else nan:.3f} source={height_source}"
-                   f" terminal_entry={int(entry)}{measurements}")
 
         sequence, frame = self.camera.latest_pose_with_sequence()
         timing.mark("camera_read")
         if self.terminal:
-            return terminal_command(height, height_source if height is not None else "unavailable", frame)
+            stage_command(ZERO_VELOCITY[:2], 0.)
+            if not self.land_request_timed_out and now - self.land_request_at >= LAND_CONFIRM_TIMEOUT_S:
+                self.land_request_timed_out = True
+                self.get_logger().warning("PX4 Land has not been confirmed. Holding in Offboard for pilot takeover.")
+            report("land_pending", self.terminal_measurements(now, frame))
+            return
         elapsed_frames = 0 if self.last_sequence is None else sequence - self.last_sequence
-        # A recent aligned observation can validate the handoff between frames,
-        # including when a marker disappears just as the aircraft crosses it.
-        if (self.descent_start is not None and height is not None and 0 <= height <= self.terminal_height
-                and elapsed_frames <= 1 and self.last_frame is not None and now - self.last_frame <= self.max_frame_age
-                and self.terminal_aligned(self.model.states[0][1])
-                and (frame is None or frame[1] is None or frame[0] == self.last_frame)):
-            return terminal_command(height, height_source, frame)
 
         def hold_for_frame(reason):
             # Polling the same frame at 20 Hz does not consume more camera frames.
@@ -535,9 +537,13 @@ class LandingNode(Node):
                 if speed > limit + 1e-6:
                     xy = np.asarray(xy) * (limit / speed)
                     self.model.revise_command(xy)
-                if self.range_height <= self.terminal_height and not self.terminal_aligned(self.model.states[0][1]):
+                if self.range_height <= self.terminal_height:
                     down = 0.
                     self.descent_start = self.low_since = self.last_request = None
+                else:
+                    self.handoff_since = None
+            if np.linalg.norm(self.velocities[-1][1]) > self.terminal_speed:
+                self.handoff_since = None
             stage_command(xy, down)
             report("repeat", f" command_ned_mps={self.command}")
             return
@@ -559,12 +565,13 @@ class LandingNode(Node):
         approach_height = self.range_height if self.range_height is not None else pad[2]
         approach_source = "dist_bottom" if self.range_height is not None else "marker_pose"
         speed_limit = self.approach_speed_limit(approach_height)
-        at_handoff = approach_height <= self.terminal_height
-        aligned = self.terminal_aligned(position) if at_handoff else True
+        near_pad = approach_height <= self.terminal_height
+        aligned = (0. < approach_height <= self.terminal_height
+                   and self.terminal_aligned(position) and np.linalg.norm(velocity) <= self.terminal_speed)
 
         def stage_model_command(xy, down):
             timing.mark("model_compute")
-            stage_command(xy, down if aligned else 0.)
+            stage_command(xy, 0. if near_pad else down)
 
         try:
             if elapsed_frames > 2:
@@ -574,17 +581,34 @@ class LandingNode(Node):
                 timing.mark("reset")
             if np.isfinite(heading):
                 self.pad_yaw = heading
-            if self.descent_start is not None and at_handoff and aligned:
-                return terminal_command(approach_height, approach_source, frame)
+            frame_gap = self.last_frame is not None and stamp - self.last_frame > 1.5 * self.period
+            if elapsed_frames > 1 or frame_gap or not aligned:
+                self.handoff_since = None
+            if aligned and self.handoff_since is None:
+                self.handoff_since = stamp
+            if self.handoff_since is not None and stamp - self.handoff_since >= self.terminal_dwell:
+                request_time = monotonic()
+                input_deadline = min(now + COMMAND_TIMEOUT_S, stamp + self.max_frame_age,
+                                     self.status[0] + STATUS_TIMEOUT_S, self.land[0] + STATUS_TIMEOUT_S,
+                                     self.velocities[-1][0] + VELOCITY_TIMEOUT_S)
+                if request_time >= input_deadline:
+                    return hold_for_frame("stale_land_handoff_inputs")
+                self.terminal = True
+                self.land_request_at = request_time
+                # Drop any queued approach command before giving PX4 ownership.
+                with self.output_lock:
+                    self.cached_command = None
+                stage_command(ZERO_VELOCITY[:2], 0.)
+                self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND, current_position=True)
+                timing.mark("land_request")
+                report("land_request", f" height_m={approach_height:.3f} source={approach_source}"
+                       + self.terminal_measurements(now, frame))
+                return
             self.model.step(stamp, position, velocity, stage_model_command, skipped_frame=elapsed_frames == 2,
                             speed_limit=speed_limit)
             timing.mark("model_commit")
             if np.isfinite(heading):
                 self.last_pad_measurement = stamp, pad_xy(position, heading), heading
-            z = self.paired(self.local_z, stamp)
-            timing.mark("pair_height")
-            if z is not None:
-                self.pad_z = z + pad[2]
             if self.command[2] > 0:
                 if self.descent_start is None:
                     self.descent_start = monotonic()
