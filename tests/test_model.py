@@ -4,7 +4,7 @@ import unittest
 import numpy as np
 import yaml
 
-from aruco_uav_landing.model import LandingModel, ModelMismatch
+from aruco_uav_landing.model import DESCENT_RATE, LandingModel, ModelMismatch
 
 
 def initial_prior():
@@ -27,7 +27,7 @@ class TestModel(unittest.TestCase):
         for k in range(3):
             self.step(k, -.4)
         xy, down = self.sent[-1]
-        self.assertEqual([v for _, v in self.sent], [0., 0., 0.2])
+        self.assertEqual([v for _, v in self.sent], [0., 0., DESCENT_RATE])
         np.testing.assert_allclose(xy, [.05, 0])
         features, predicted = self.model.pending
         np.testing.assert_allclose(features[10:12], xy / .5)

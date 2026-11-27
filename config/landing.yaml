@@ -25,6 +25,13 @@
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
     camera_offset_body_m: [-0.10, -0.0362, 0.0]  # PX4 body frame: 10 cm aft, 3.62 cm right (from mean landing error)
     camera_fps: 8.0
+    # Heights use the PX4 distance-to-ground or the aircraft-to-pad vertical
+    # separation, measured from the vehicle reference point (not the gear).
+    xy_taper_start_height_m: 1.0       # 0.50 m/s XY command ceiling here and above.
+    xy_taper_min_speed_mps: 0.05       # Approach ceiling at/below terminal_height_m.
+    terminal_height_m: 0.20
+    terminal_entry_radius_m: 0.10
+    terminal_entry_max_speed_mps: 0.08 # Measured horizontal velocity at handoff.
     max_frame_age_s: 0.330  # Controller freshness limit, measured from the frame timestamp.
     exposure_us: 800.0
     max_reprojection_rms_px: 4.0

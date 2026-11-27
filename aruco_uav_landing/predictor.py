@@ -3,10 +3,10 @@ import clarabel
 import numpy as np
 from scipy import sparse
 
-from .model import ModelMismatch
+from .model import MAX_XY_SPEED, ModelMismatch
 
 
-def first_command(model, measured_features, position, last_command, dt):
+def first_command(model, measured_features, position, last_command, dt, speed_limit=MAX_XY_SPEED):
     horizon = model.prediction_steps
     # Each row is an affine function of all planned XY commands: [offset, coefficients].
     width = 1 + 2 * horizon
@@ -28,7 +28,7 @@ def first_command(model, measured_features, position, last_command, dt):
         costs.extend((predicted_position.copy(), output[2:],
                       np.sqrt(model.command_regularization) * change))
         # Each 3D Lorentz cone enforces a Euclidean norm bound in physical units.
-        for affine, bound in ((command, 0.5), (change, 0.5 * interval)):
+        for affine, bound in ((command, speed_limit), (change, 0.5 * interval)):
             constraints.append(np.vstack((np.zeros(width-1), -affine[:, 1:])))
             offsets.extend((bound, *affine[:, 0]))
         features = np.vstack((output[2:], features[:4], output[:2], features[6:8],
@@ -54,7 +54,7 @@ def first_command(model, measured_features, position, last_command, dt):
         raise ModelMismatch(f"Multi-step command solve returned {result.status}")
     plan = np.asarray(result.x).reshape(horizon, 2)
     changes = np.diff(plan, axis=0, prepend=last_command[None, :])
-    if (not np.isfinite(plan).all() or np.any(np.linalg.norm(plan, axis=1) > .5 + 1e-6)
+    if (not np.isfinite(plan).all() or np.any(np.linalg.norm(plan, axis=1) > speed_limit + 1e-6)
             or np.any(np.linalg.norm(changes, axis=1) > .5 * intervals + 1e-6)):
         raise ModelMismatch("Infeasible multi-step command plan")
     return plan[0].copy()

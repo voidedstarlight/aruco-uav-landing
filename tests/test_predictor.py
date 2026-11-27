@@ -8,6 +8,25 @@ from tests.test_model import initial_prior
 
 
 class TestPredictor(unittest.TestCase):
+    @unittest.skipUnless(find_spec("clarabel") and find_spec("scipy"), "requires predictor extra")
+    def test_radial_ceiling_and_abrupt_height_change(self):
+        for steps in (0, 10):
+            with self.subTest(steps=steps):
+                model = LandingModel(initial_prior(), .125, 0., prediction_steps=steps)
+                sent = []
+                def update(k, limit):
+                    model.step(k*.125, np.array([.5, -.5]), np.zeros(2),
+                               lambda xy, down: sent.append(xy.copy()), speed_limit=limit)
+                for k in range(6):
+                    update(k, .15)
+                self.assertLessEqual(max(np.linalg.norm(x) for x in sent), .150001)
+                self.assertGreater(np.linalg.norm(sent[-1]), .12)
+                self.assertLessEqual(max(np.linalg.norm(x) for x in np.diff(sent, axis=0)), .062501)
+                previous = sent[-1]
+                update(6, .02)
+                np.testing.assert_allclose(sent[-1], .02 * previous / np.linalg.norm(previous))
+                np.testing.assert_allclose(model.pending[0][10:12] * .5, sent[-1])
+
     def test_invalid_horizon(self):
         for steps in (-1, 1.5, True):
             with self.subTest(steps=steps), self.assertRaises(ValueError):

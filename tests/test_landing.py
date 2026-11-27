@@ -10,6 +10,7 @@ from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
 from rclpy.parameter import Parameter
 
 from aruco_uav_landing.landing import LandingNode, pad_heading, pad_relative_position
+from aruco_uav_landing.model import DESCENT_RATE
 from aruco_uav_landing.vision import PadPose
 from tests.test_model import initial_prior
 
@@ -66,7 +67,7 @@ class TestLanding(unittest.TestCase):
         node.status, node.land = (start, status), (start, False)
         node.attitudes.append((start, [1., 0., 0., 0.]))
         # With the configured mount, printed top points east, right points south.
-        pose = PadPose(np.array([-.2, .1, .15]), np.array([1., 0., 0.]))
+        pose = PadPose(np.array([-.02, .01, .15]), np.array([1., 0., 0.]))
         node.camera.latest_pose_with_sequence.return_value = 1, (start, pose)
 
         def tick(offset, velocity):
@@ -80,12 +81,12 @@ class TestLanding(unittest.TestCase):
         def vector(log, field):
             return json.loads(re.search(rf"\b{field}=(\[[^\]]+\])", log)[1])
 
-        entry = tick(.05, [.4, -.2])
+        entry = tick(.05, [.04, -.02])
         self.assertIn("action=terminal_descent", entry)
         self.assertIn("terminal_entry=1", entry)
         self.assertIn("pad_error_source=current_frame", entry)
-        np.testing.assert_allclose(vector(entry, "pad_error_xy_m"), [-.1, .2])
-        np.testing.assert_allclose(vector(entry, "velocity_pad_xy_mps"), [-.4, -.2])
+        np.testing.assert_allclose(vector(entry, "pad_error_xy_m"), [-.01, .02])
+        np.testing.assert_allclose(vector(entry, "velocity_pad_xy_mps"), [-.04, -.02])
         self.assertIn("velocity_down_mps=0.0800", entry)
         node.camera.latest_pose_with_sequence.return_value = 2, (start + .10, None)
         missing = tick(.15, [-.3, .1])
@@ -93,10 +94,65 @@ class TestLanding(unittest.TestCase):
         self.assertIn("pose_status=no_pose", missing)
         self.assertIn("pad_error_source=last_valid", missing)
         self.assertIn("pad_pose_age_ms=150.0", missing)
-        np.testing.assert_allclose(vector(missing, "pad_error_xy_m"), [-.1, .2])
+        np.testing.assert_allclose(vector(missing, "pad_error_xy_m"), [-.01, .02])
         np.testing.assert_allclose(vector(missing, "velocity_pad_xy_mps"), [.3, .1])
         node.restart()
         self.assertIn("pad_error_source=unavailable", node.terminal_measurements(start + .15, None))
+
+    def test_speed_taper_and_low_height_entry_gates(self):
+        node = self.make_node()
+        limits = [node.approach_speed_limit(h) for h in (.1, .2, .6, 1., 2.)]
+        np.testing.assert_allclose(limits, [.05, .05, .275, .5, .5])
+        status = VehicleStatus()
+        status.arming_state = VehicleStatus.ARMING_STATE_ARMED
+        status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
+        start = monotonic()
+        node.active = True
+
+        def observe(k, offset, speed):
+            stamp = start + k * node.period
+            node.status, node.land = (stamp, status), (stamp, False)
+            node.velocities.append((stamp, np.array([0., speed])))
+            node.attitudes.append((stamp, [1., 0., 0., 0.]))
+            pose = PadPose(np.array([offset, 0., .18]), np.array([1., 0., 0.]))
+            node.camera.latest_pose_with_sequence.return_value = k, (stamp, pose)
+            with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
+                node.tick()
+            return node.command
+
+        # Vision supplies height here; neither ranging nor local z is available.
+        for k in range(4):
+            cmd = observe(k, .12, 0.)
+        self.assertFalse(node.terminal)
+        self.assertEqual(cmd[2], 0.)  # Outside entry radius.
+        self.assertGreater(np.linalg.norm(cmd[:2]), 0.)
+        self.assertLessEqual(np.linalg.norm(cmd[:2]), .050001)
+        self.assertEqual(observe(4, .08, .12)[2], 0.)  # Inside radius but moving too fast.
+        self.assertFalse(node.terminal)
+        observe(5, .08, .02)
+        np.testing.assert_allclose(observe(6, .08, .02), [0., 0., DESCENT_RATE])
+        self.assertTrue(node.terminal)
+
+    def test_repeat_respects_new_range_limit(self):
+        node = self.make_node()
+        now = monotonic()
+        status = VehicleStatus()
+        status.arming_state = VehicleStatus.ARMING_STATE_ARMED
+        status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
+        node.status, node.land = (now, status), (now, False)
+        node.active = True
+        node.descent_start = now
+        node.last_frame, node.last_sequence = now, 3
+        node.range_height = .18
+        node.command = [.24, .18, DESCENT_RATE]
+        node.model.commands.appendleft(np.array(node.command[:2]))
+        node.model.states.appendleft((now, np.array([.25, 0.]), np.zeros(2)))
+        node.velocities.append((now, np.zeros(2)))
+        node.camera.latest_pose_with_sequence.return_value = 3, (now, MagicMock())
+        node.tick()
+        np.testing.assert_allclose(node.command, [.04, .03, 0.])
+        np.testing.assert_allclose(node.model.commands[0], node.command[:2])
+        self.assertFalse(node.terminal)
 
     def test_arming_offboard_loss_and_stale_vision(self):
         node = self.make_node()
@@ -129,7 +185,7 @@ class TestLanding(unittest.TestCase):
         msg = node.trajectory.publish.call_args.args[0]
         self.assertTrue(np.isnan(msg.position).all())
         self.assertGreater(msg.velocity[0], 0)
-        self.assertAlmostEqual(msg.velocity[2], .2)
+        self.assertAlmostEqual(msg.velocity[2], DESCENT_RATE)
         self.assertTrue(np.isnan(msg.yawspeed))
         with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .309):
             node.tick()
@@ -174,20 +230,20 @@ class TestLanding(unittest.TestCase):
 
         for sequence in range(1, 5):
             tick(sequence, position)
-        self.assertAlmostEqual(node.command[2], .2)
+        self.assertAlmostEqual(node.command[2], DESCENT_RATE)
         weights = node.model.weights.copy()
         self.assertFalse(np.array_equal(weights, node.model.initial))
 
         for delay in (0., .05, .10, .15):
             np.testing.assert_array_equal(tick(5, None, delay), [0., 0., 0.])
         self.assertIsNone(node.descent_start)
-        self.assertAlmostEqual(tick(6, position)[2], .2)
+        self.assertAlmostEqual(tick(6, position)[2], DESCENT_RATE)
         np.testing.assert_array_equal(node.model.weights, weights)
         features, _ = node.model.pending
         np.testing.assert_array_equal(features[12:14], [0., 0.])  # Previous applied command was hold.
 
         # A single skipped capture between polls also preserves the model.
-        self.assertAlmostEqual(tick(8, position)[2], .2)
+        self.assertAlmostEqual(tick(8, position)[2], DESCENT_RATE)
         np.testing.assert_array_equal(node.model.weights, weights)
         # A valid recovery pose outside the radius permits lateral guidance only.
         tick(9, None)
@@ -198,14 +254,14 @@ class TestLanding(unittest.TestCase):
         tick(12, None)
         np.testing.assert_array_equal(node.model.weights, node.model.initial)
         self.assertIsNone(node.last_frame)
-        self.assertEqual([tick(i, position)[2] for i in (13, 14, 15)], [0., 0., .2])
+        self.assertEqual([tick(i, position)[2] for i in (13, 14, 15)], [0., 0., DESCENT_RATE])
         # When two results were missed between polls, consume the fresh frame
         # immediately as the first warmup sample, including on subsequent polls.
         self.assertEqual(tick(18, position)[2], 0.)
         self.assertEqual(tick(18, position, .05)[2], 0.)
-        self.assertEqual([tick(i, position)[2] for i in (19, 20)], [0., .2])
+        self.assertEqual([tick(i, position)[2] for i in (19, 20)], [0., DESCENT_RATE])
 
-    def test_blind_descent_requires_prior_alignment_and_live_height(self):
+    def test_terminal_latch_survives_rebound_loss_and_telemetry_reset(self):
         node = self.make_node()
         status = VehicleStatus()
         status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
@@ -230,20 +286,28 @@ class TestLanding(unittest.TestCase):
         node.range_height = None
         for i in range(1, 4):
             command = observe(.2 * i, [.1, 0., .25], -1.)
-        self.assertAlmostEqual(command[2], .2)
+        self.assertAlmostEqual(command[2], DESCENT_RATE)
         # Pad was at local z = -0.75. Updated vehicle z implies 0.15 m clearance.
-        np.testing.assert_allclose(observe(.65, None, -.90), [0, 0, .2])
+        np.testing.assert_allclose(observe(.65, None, -.90), [0, 0, DESCENT_RATE])
         self.assertAlmostEqual(node.trajectory.publish.call_args.args[0].yaw, -np.pi / 2)
-        node.range_height = .2
-        np.testing.assert_allclose(observe(.70, None, -.90), [0, 0, 0])
-        node.range_height = .1
-        np.testing.assert_allclose(observe(.75, None, -.90), [0, 0, 0])
+        node.range_height = .32
+        np.testing.assert_allclose(observe(.70, [.4, 0., .32], -.90), [0, 0, DESCENT_RATE])
+        node.restart()  # A local estimator reset within the same armed Offboard session.
+        node.range_height = None
+        np.testing.assert_allclose(observe(.75, None, -.90), [0, 0, DESCENT_RATE])
+        self.assertIsNotNone(node.descent_start)
+        status.nav_state = VehicleStatus.NAVIGATION_STATE_MANUAL
+        with patch.object(node, "timestamp", return_value=start + .80):
+            node.on_status(status)
+        self.assertFalse(node.terminal)
+        self.assertIsNone(node.descent_start)
 
     def test_touchdown_confirmation_dwell_and_retry(self):
         node = self.make_node()
         start = monotonic()
         node.active = True
         node.descent_start = start
+        node.terminal = True
         node.range_height = .1
         status = VehicleStatus()
         status.system_id, status.component_id = 2, 1

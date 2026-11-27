@@ -11,6 +11,7 @@ def bounded(vector, limit):
 
 DESCENT_RATE = 0.10
 DESCENT_RADIUS = 0.40
+MAX_XY_SPEED = 0.50
 
 
 class ModelMismatch(ValueError):
@@ -62,10 +63,19 @@ class LandingModel:
         self.previous_error = self.last_mu = None
         self.commands.appendleft(np.zeros(2))
 
-    def step(self, stamp, position, velocity, publish, *, skipped_frame=False):
+    def revise_command(self, command):
+        """The range reading tightened the cap between two camera observations."""
+        self.commands[0] = np.array(command, dtype=float)
+        # Two setpoints acted during this sample interval; skip its adaptation.
+        self.pending = None
+        self.previous_error = self.last_mu = None
+
+    def step(self, stamp, position, velocity, publish, *, skipped_frame=False, speed_limit=MAX_XY_SPEED):
         """Process one new camera observation. Commit history after local publication."""
         if not np.isfinite(np.r_[stamp, position, velocity]).all():
             raise ModelMismatch("Nonfinite observation")
+        if not 0 < speed_limit <= MAX_XY_SPEED:
+            raise ValueError("Invalid horizontal speed limit")
         dt = self.period
         if self.states:
             dt = stamp - self.states[0][0]
@@ -114,8 +124,13 @@ class LandingModel:
             if np.linalg.eigvalsh((relative + relative.T) / 2)[0] < 0.1:
                 raise ModelMismatch("Horizontal command response below 10% of prior")
             distance = np.linalg.norm(position)
-            if self.prediction_steps:
-                command = self.predict_command(self, features, position, last, dt)
+            last_speed = np.linalg.norm(last)
+            if last_speed > speed_limit and (last_speed - speed_limit >= 0.5 * dt or not self.prediction_steps):
+                # A sudden height drop can put the previous command outside the new
+                # speed disk. Its nearest admissible point is pure braking.
+                command = bounded(last, speed_limit)
+            elif self.prediction_steps:
+                command = self.predict_command(self, features, position, last, dt, speed_limit)
             else:
                 gain = self.weights[:, 10:12] / self.xscale[10:12]
                 speed = min(0.5, np.sqrt(0.6 * distance), distance / self.approach_time_s)
@@ -126,7 +141,7 @@ class LandingModel:
                     raise ModelMismatch("Ill-conditioned command solve")
                 rhs = gain.T @ (desired - self.weights @ features) + self.command_regularization * last
                 raw = np.linalg.solve(system, rhs)
-                command = last + bounded(bounded(raw, 0.5) - last, 0.5 * dt)
+                command = last + bounded(bounded(raw, speed_limit) - last, 0.5 * dt)
             if not np.isfinite(command).all():
                 raise ModelMismatch("Nonfinite command")
             features[10:12] = command / self.xscale[10:12]
