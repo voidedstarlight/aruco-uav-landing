@@ -197,6 +197,50 @@ class TestLanding(unittest.TestCase):
         np.testing.assert_allclose(cycle(5, None), [0., 0., DESCENT_RATE])
         node.command_pub.publish.assert_not_called()
 
+    def test_terminal_speed_increase_requires_five_consecutive_low_camera_frames(self):
+        node = self.make_node(px4_land_handoff_enabled=False, camera_fps=8.,
+                              camera_offset_body_m=[0., 0., -.11])
+        start = monotonic()
+        node.active = node.terminal = True
+        status = VehicleStatus(arming_state=VehicleStatus.ARMING_STATE_ARMED,
+                               nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+
+        def cycle(sequence, height, delay=0.):
+            exposure = start + sequence * node.period
+            now = exposure + delay
+            node.status, node.land = (now, status), (now, False)
+            node.velocities.append((now, np.zeros(2)))
+            node.attitudes.append((exposure, [1., 0., 0., 0.]))
+            pose = None if height is None else PadPose(np.array([0., 0., height]), np.array([1., 0., 0.]))
+            node.camera.latest_pose_with_sequence.return_value = sequence, (exposure, pose)
+            with patch("aruco_uav_landing.landing.monotonic", return_value=now):
+                node.tick()
+                node.publish_output()
+            return node.trajectory.publish.call_args.args[0].velocity
+
+        for sequence in range(1, 6):
+            # The gear-relative height is only 5 cm, but the lens is above 15 cm.
+            np.testing.assert_allclose(cycle(sequence, .16), [0., 0., DESCENT_RATE])
+        cycle(6, .14)
+        for delay in (.02, .04, .06, .08, .10):
+            np.testing.assert_allclose(cycle(6, .14, delay), [0., 0., DESCENT_RATE])
+        self.assertEqual(node.close_camera_frames, 1)
+        cycle(7, None)
+        self.assertEqual(node.close_camera_frames, 0)
+        cycle(8, .14)
+        cycle(10, .14)  # A skipped capture breaks the streak.
+        self.assertEqual(node.close_camera_frames, 1)
+        for sequence in (11, 12, 13):
+            np.testing.assert_allclose(cycle(sequence, .14), [0., 0., DESCENT_RATE])
+        np.testing.assert_allclose(cycle(14, .14), [0., 0., .40])
+        np.testing.assert_allclose(cycle(15, None), [0., 0., .40])
+
+        landed_at = start + 15 * node.period
+        node.land = landed_at, True
+        with patch("aruco_uav_landing.landing.monotonic", return_value=landed_at):
+            node.publish_output()
+        np.testing.assert_array_equal(node.trajectory.publish.call_args.args[0].velocity, [0., 0., 0.])
+
     def test_landing_rejection_climbs_one_metre_then_requires_a_new_pose(self):
         node = self.make_node()
         start = monotonic()

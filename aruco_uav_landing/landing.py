@@ -24,6 +24,9 @@ COMMAND_TIMEOUT_S = 0.20
 STATUS_TIMEOUT_S = 1.5
 VELOCITY_TIMEOUT_S = 0.35
 LAND_CONFIRM_TIMEOUT_S = 1.0
+CLOSE_DESCENT_RATE_MPS = 0.40
+CLOSE_CAMERA_HEIGHT_M = 0.15
+CLOSE_CAMERA_FRAMES = 5
 RETRY_CLIMB_SPEED_MPS = 0.30
 RETRY_HEIGHT_TOLERANCE_M = 0.03
 RETRY_SETTLED_SPEED_MPS = 0.05
@@ -181,6 +184,8 @@ class LandingNode(Node):
             self.descent_start = None
         self.low_since = self.last_request = None
         self.handoff_since = None
+        self.close_camera_frames = 0
+        self.last_close_frame = None
         self.last_pad_measurement = None  # (exposure time, signed aircraft XY on pad, pad heading)
         self.accept_after = monotonic() if accept_after is None else accept_after
         self.last_frame = None
@@ -426,6 +431,40 @@ class LandingNode(Node):
         return (np.linalg.norm(position) <= self.terminal_radius
                 and np.linalg.norm(self.velocities[-1][1]) <= self.terminal_speed)
 
+    def terminal_down_command(self, now, sequence, frame):
+        if self.close_camera_frames >= CLOSE_CAMERA_FRAMES:
+            return CLOSE_DESCENT_RATE_MPS
+        if (frame is None or frame[1] is None or frame[0] < self.accept_after
+                or not 0. <= now - frame[0] <= self.max_frame_age):
+            self.close_camera_frames = 0
+            self.last_close_frame = None
+            return DESCENT_RATE
+        stamp, pose = frame
+        previous = self.last_close_frame
+        if previous is not None and sequence == previous[0]:
+            return DESCENT_RATE
+
+        attitude = self.paired(self.attitudes, stamp)
+        camera_height = nan
+        if attitude is not None:
+            # Lens-to-pad height, with the vehicle-reference lever arm omitted.
+            camera_height = body_to_ned(self.mount @ pose.centre_camera_m, attitude)[2]
+        if not 0. < camera_height < CLOSE_CAMERA_HEIGHT_M:
+            self.close_camera_frames = 0
+            self.last_close_frame = None
+            return DESCENT_RATE
+        if previous is not None and (sequence != previous[0] + 1
+                                     or not 0. < stamp - previous[1] <= 1.5 * self.period):
+            self.close_camera_frames = 0
+        self.last_close_frame = sequence, stamp
+        self.close_camera_frames += 1
+        if self.close_camera_frames == CLOSE_CAMERA_FRAMES:
+            self.get_logger().info(f"Terminal descent increased to {CLOSE_DESCENT_RATE_MPS:.2f} m/s"
+                                   f" after {CLOSE_CAMERA_FRAMES} frames below {CLOSE_CAMERA_HEIGHT_M:.2f} m"
+                                   f" camera_height_m={camera_height:.3f}")
+            return CLOSE_DESCENT_RATE_MPS
+        return DESCENT_RATE
+
     def tick(self):
         timing = StageTimings()
         now = monotonic()
@@ -566,8 +605,10 @@ class LandingNode(Node):
         timing.mark("camera_read")
         if self.terminal:
             if not self.px4_land_handoff_enabled:
-                stage_command(ZERO_VELOCITY[:2], DESCENT_RATE)
-                report("terminal_descent", self.terminal_measurements(now, frame))
+                down = self.terminal_down_command(monotonic(), sequence, frame)
+                stage_command(ZERO_VELOCITY[:2], down)
+                report("terminal_descent", f" command_down_mps={down:.2f}"
+                       f" close_camera_frames={self.close_camera_frames}" + self.terminal_measurements(now, frame))
                 return
             stage_command(ZERO_VELOCITY[:2], 0.)
             if not self.land_request_timed_out and now - self.land_request_at >= LAND_CONFIRM_TIMEOUT_S:
@@ -676,7 +717,8 @@ class LandingNode(Node):
                     action = "land_request"
                 else:
                     self.descent_start = request_time
-                    stage_command(ZERO_VELOCITY[:2], DESCENT_RATE)
+                    down = self.terminal_down_command(request_time, sequence, frame)
+                    stage_command(ZERO_VELOCITY[:2], down)
                     action = "terminal_descent"
                 report(action, f" height_m={approach_height:.3f} source={approach_source}"
                        + self.terminal_measurements(now, frame))
