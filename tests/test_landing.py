@@ -1,15 +1,17 @@
 import json
 import re
 import unittest
+from threading import Event, Thread
 from time import monotonic
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 import rclpy
 from px4_msgs.msg import VehicleCommand, VehicleLocalPosition, VehicleStatus
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.parameter import Parameter
 
-from aruco_uav_landing.landing import LandingNode, pad_heading, pad_relative_position
+from aruco_uav_landing.landing import COMMAND_TIMEOUT_S, LandingNode, pad_heading, pad_relative_position
 from aruco_uav_landing.model import DESCENT_RATE
 from aruco_uav_landing.vision import PadPose
 from tests.test_model import initial_prior
@@ -163,15 +165,18 @@ class TestLanding(unittest.TestCase):
         node.status = now, status
         node.velocities.append((now, np.zeros(2)))
         node.tick()
+        node.publish_output()
         status.arming_state = VehicleStatus.ARMING_STATE_ARMED
         status.nav_state = VehicleStatus.NAVIGATION_STATE_MANUAL
         node.tick()
+        node.publish_output()
         node.trajectory.publish.assert_not_called()
         self.assertTrue(node.mode.publish.call_args.args[0].velocity)
         status.nav_state = VehicleStatus.NAVIGATION_STATE_OFFBOARD
         node.land = now, False
         node.camera.latest_pose_with_sequence.return_value = (0, None)
         node.tick()
+        node.publish_output()
         self.assertTrue(np.isnan(node.trajectory.publish.call_args.args[0].yaw))
         for i in range(3):
             stamp = now + node.period * (i + 1)
@@ -181,6 +186,7 @@ class TestLanding(unittest.TestCase):
             node.camera.latest_pose_with_sequence.return_value = i + 1, (stamp, pose)
             with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
                 node.tick()
+                node.publish_output()
             self.assertAlmostEqual(node.trajectory.publish.call_args.args[0].yaw, np.pi / 2)
         msg = node.trajectory.publish.call_args.args[0]
         self.assertTrue(np.isnan(msg.position).all())
@@ -189,16 +195,19 @@ class TestLanding(unittest.TestCase):
         self.assertTrue(np.isnan(msg.yawspeed))
         with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .309):
             node.tick()
+            node.publish_output()
         np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, msg.velocity)
         self.assertEqual(node.trajectory.publish.call_args.args[0].yaw, msg.yaw)
         self.assertEqual(node.last_frame, stamp)
         with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .331):
             node.tick()
+            node.publish_output()
         np.testing.assert_allclose(node.trajectory.publish.call_args.args[0].velocity, [0, 0, 0])
         self.assertEqual(node.last_frame, stamp)
         node.velocities.append((stamp + .53, np.zeros(2)))
         with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .531):
             node.tick()
+            node.publish_output()
         self.assertIsNone(node.last_frame)
         self.assertEqual(node.trajectory.publish.call_args.args[0].yaw, msg.yaw)
         node.restart()
@@ -206,7 +215,65 @@ class TestLanding(unittest.TestCase):
         node.trajectory.publish.reset_mock()
         status.arming_state = VehicleStatus.ARMING_STATE_DISARMED
         node.tick()
+        node.publish_output()
         node.trajectory.publish.assert_not_called()
+
+    def test_output_watchdog_expires_motion_and_heartbeats_during_failsafe(self):
+        node = self.make_node()
+        start = monotonic()
+        status = VehicleStatus(arming_state=VehicleStatus.ARMING_STATE_ARMED,
+                               nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        node.status, node.land = (start, status), (start, False)
+        node.velocities.append((start, np.zeros(2)))
+        node.cached_command = (start + COMMAND_TIMEOUT_S, (.03, 0., DESCENT_RATE), .2)
+        with patch("aruco_uav_landing.landing.monotonic", return_value=start + .10):
+            node.publish_output()
+        active = node.trajectory.publish.call_args.args[0]
+        np.testing.assert_allclose(active.velocity, [.03, 0., DESCENT_RATE])
+        self.assertEqual(active.timestamp, node.mode.publish.call_args.args[0].timestamp)
+        with patch("aruco_uav_landing.landing.monotonic", return_value=start + COMMAND_TIMEOUT_S + .01):
+            node.publish_output()
+            np.testing.assert_array_equal(node.trajectory.publish.call_args.args[0].velocity, [0, 0, 0])
+            self.assertTrue(node.output_interrupted)
+            status.failsafe = True
+            node.publish_output()
+        self.assertEqual(node.mode.publish.call_count, 3)
+        self.assertEqual(node.trajectory.publish.call_count, 2)
+        with patch("aruco_uav_landing.landing.monotonic", return_value=start + .36):
+            node.publish_output()
+        self.assertEqual(node.mode.publish.call_count, 3)
+
+    def test_output_runs_while_guidance_waits_for_vision(self):
+        node = self.make_node()
+        entered, release, output = Event(), Event(), Event()
+
+        def blocked_vision():
+            entered.set()
+            release.wait(2.)
+            return 0, None
+
+        def observe_output(_):
+            if entered.is_set() and not release.is_set():
+                output.set()
+
+        node.camera.latest_pose_with_sequence.side_effect = blocked_vision
+        node.trajectory.publish.side_effect = observe_output
+        stamp = monotonic()
+        status = VehicleStatus(arming_state=VehicleStatus.ARMING_STATE_ARMED,
+                               nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        node.status, node.land = (stamp, status), (stamp, False)
+        node.velocities.append((stamp, np.zeros(2)))
+        executor = MultiThreadedExecutor(num_threads=2)
+        executor.add_node(node)
+        spinner = Thread(target=executor.spin)
+        spinner.start()
+        try:
+            self.assertTrue(entered.wait(1.))
+            self.assertTrue(output.wait(.25))
+        finally:
+            release.set()
+            executor.shutdown()
+            spinner.join()
 
     def test_resume_after_one_miss_and_warm_up_after_two(self):
         node = self.make_node()
@@ -279,6 +346,7 @@ class TestLanding(unittest.TestCase):
             node.camera.latest_pose_with_sequence.return_value = node.iteration + 1, frame
             with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
                 node.tick()
+                node.publish_output()
             return node.command
 
         node.range_height = .1

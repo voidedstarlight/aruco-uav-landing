@@ -1,6 +1,7 @@
 """ArUco-relative NLMS horizontal guidance and constant-rate NED descent."""
 from collections import deque
 from math import nan
+from threading import Lock
 from time import monotonic
 
 import numpy as np
@@ -8,12 +9,21 @@ import rclpy
 from px4_msgs.msg import (OffboardControlMode, TrajectorySetpoint, VehicleAttitude, VehicleCommand,
                           VehicleLandDetected, VehicleLocalPosition, VehicleStatus)
 from rcl_interfaces.msg import ParameterDescriptor
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.clock import Clock, ClockType
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
 from .model import DESCENT_RADIUS, DESCENT_RATE, MAX_XY_SPEED, LandingModel, ModelMismatch
 from .timing import StageTimings
 from .vision import PadCamera
+
+OUTPUT_PERIOD_S = 0.05
+COMMAND_TIMEOUT_S = 0.20
+STATUS_TIMEOUT_S = 1.5
+VELOCITY_TIMEOUT_S = 0.35
+ZERO_VELOCITY = (0., 0., 0.)
 
 
 def topic(path, message):
@@ -123,6 +133,9 @@ class LandingNode(Node):
         self.active = self.fault = False
         self.terminal = False
         self.iteration = 0
+        self.output_lock = Lock()
+        self.cached_command = None
+        self.output_interrupted = False
         self.restart()
         for name, kind, callback in [
             ("/fmu/out/vehicle_status_v4", VehicleStatus, self.on_status),
@@ -131,10 +144,17 @@ class LandingNode(Node):
             (topic("out/vehicle_attitude", VehicleAttitude), VehicleAttitude, self.on_attitude),
         ]:
             self.create_subscription(kind, name, callback, qos_profile_sensor_data)
-        self.create_timer(min(0.05, self.period / 4), self.tick)
+        # Guidance and its telemetry callbacks share the default group. Output
+        # has its own worker and never waits for a vision read or a model solve.
+        self.output_group = MutuallyExclusiveCallbackGroup()
+        self.create_timer(OUTPUT_PERIOD_S, self.publish_output, callback_group=self.output_group,
+                          clock=Clock(clock_type=ClockType.STEADY_TIME))
+        self.create_timer(min(OUTPUT_PERIOD_S, self.period / 4), self.tick)
         self.camera.worker.start()
 
     def restart(self, accept_after=None, *, keep_heading=False):
+        with self.output_lock:
+            self.cached_command = None
         self.model.reset()
         # The terminal latch belongs to the armed Offboard session. Sensor and
         # model resets must not re-enable XY or lose the disarm entry timestamp.
@@ -166,10 +186,11 @@ class LandingNode(Node):
         return monotonic() - max(0., age)
 
     def on_status(self, msg):
-        stamp = self.timestamp(msg, 1.5)
+        stamp = self.timestamp(msg, STATUS_TIMEOUT_S)
         if stamp is not None:
-            gap = self.status is not None and stamp - self.status[0] > 1.5
-            self.status = stamp, msg
+            gap = self.status is not None and stamp - self.status[0] > STATUS_TIMEOUT_S
+            with self.output_lock:
+                self.status = stamp, msg
             if not armed_offboard(msg):
                 self.terminal = False
             if not armed_offboard(msg) or msg.failsafe:
@@ -179,11 +200,12 @@ class LandingNode(Node):
                 self.restart()
 
     def on_land(self, msg):
-        stamp = self.timestamp(msg, 1.5)
+        stamp = self.timestamp(msg, STATUS_TIMEOUT_S)
         if stamp is not None:
             if self.land and self.land[1] and not msg.landed:
                 self.restart()
-            self.land = stamp, msg.landed
+            with self.output_lock:
+                self.land = stamp, msg.landed
             self.get_logger().info(f"land detector in_descend={msg.in_descend} low_throttle={msg.has_low_throttle}"
                                    f" ground_contact={msg.ground_contact} maybe_landed={msg.maybe_landed}"
                                    f" landed={msg.landed}")
@@ -262,16 +284,48 @@ class LandingNode(Node):
             return earlier[1]
         return None
 
-    def send(self, xy, down):
+    def publish_output(self):
+        with self.output_lock:
+            now = monotonic()
+            status, land = self.status, self.land
+            # A telemetry callback may clear this deque on an estimator reset.
+            try:
+                velocity_stamp, _ = self.velocities[-1]
+            except IndexError:
+                velocity_stamp = -np.inf
+            telemetry_fresh = (status is not None and now - status[0] <= STATUS_TIMEOUT_S
+                               and now - velocity_stamp <= VELOCITY_TIMEOUT_S)
+            offboard = telemetry_fresh and armed_offboard(status[1]) and not status[1].failsafe
+            cached = self.cached_command
+            if cached is not None and (not offboard or now >= cached[0]):
+                self.cached_command = None
+                self.output_interrupted |= cached[1] != ZERO_VELOCITY
+                cached = None
+            if not telemetry_fresh:
+                return
+
+            timestamp = self.get_clock().now().nanoseconds // 1000
+            mode = OffboardControlMode()
+            mode.timestamp = timestamp
+            mode.velocity = True
+            self.mode.publish(mode)
+            if not offboard:
+                return
+
+            velocity, yaw = ZERO_VELOCITY, nan
+            if cached is not None and land is not None and now - land[0] <= STATUS_TIMEOUT_S:
+                if not land[1] or cached[1] == ZERO_VELOCITY:
+                    _, velocity, yaw = cached
+            self.publish_setpoint(timestamp, velocity, yaw)
+
+    def publish_setpoint(self, timestamp, velocity, yaw):
         msg = TrajectorySetpoint()
-        msg.timestamp = self.get_clock().now().nanoseconds // 1000
+        msg.timestamp = timestamp
         msg.position = msg.acceleration = msg.jerk = [nan] * 3
-        msg.velocity = [float(xy[0]), float(xy[1]), down]
-        msg.yaw = float(self.pad_yaw)
+        msg.velocity = list(velocity)
+        msg.yaw = yaw
         msg.yawspeed = nan
         self.trajectory.publish(msg)
-        self.command = list(msg.velocity)
-        self.command_stamp_us = msg.timestamp
 
     def request_disarm(self, now):
         if (self.descent_start is None or self.land[0] <= self.descent_start
@@ -342,23 +396,45 @@ class LandingNode(Node):
         self.iteration += 1
         frame = None
         yaw_log = ""
+        staged = None
+
+        with self.output_lock:
+            interrupted = self.output_interrupted
+            self.output_interrupted = False
+        if interrupted:
+            self.command = list(ZERO_VELOCITY)
+            if not self.terminal and not self.frame_hold:
+                self.model.record_hold()
+                self.frame_hold = True
+                self.descent_start = self.low_since = self.last_request = None
+            timing.mark("output_watchdog_hold")
 
         def report(action, details=""):
+            if staged is not None:
+                with self.output_lock:
+                    if not self.output_interrupted and monotonic() < staged[0]:
+                        self.cached_command = staged
+                    elif staged[1] != ZERO_VELOCITY:
+                        self.output_interrupted = True
             source = "" if frame is None else f" frame_s={frame[0]:.9f} age_ms={(now-frame[0])*1000:.1f}"
             timing.mark("report_prep")
             self.get_logger().info(f"control tick={self.iteration} action={action}{source}{details}{yaw_log} {timing.fields()}")
 
-        def publish(xy, down):
-            nonlocal yaw_log
-            self.send(xy, down)
+        def stage_command(xy, down):
+            nonlocal staged, yaw_log
+            self.command = [float(xy[0]), float(xy[1]), float(down)]
+            deadline = now + COMMAND_TIMEOUT_S
+            if frame is not None and not self.terminal and tuple(self.command) != ZERO_VELOCITY:
+                deadline = min(deadline, frame[0] + self.max_frame_age)
+            staged = (deadline, tuple(self.command), float(self.pad_yaw))
             yaw_log = f" yaw_setpoint_rad={self.pad_yaw:.5f}"
-            timing.mark("setpoint_publish")
+            timing.mark("setpoint_stage")
 
-        if self.status is None or now - self.status[0] > 1.5:
+        if self.status is None or now - self.status[0] > STATUS_TIMEOUT_S:
             gate = "status_unavailable_or_stale"
         elif self.status[1].failsafe:
             gate = "failsafe"
-        elif not self.velocities or now - self.velocities[-1][0] > 0.35:
+        elif not self.velocities or now - self.velocities[-1][0] > VELOCITY_TIMEOUT_S:
             gate = "velocity_unavailable_or_stale"
         else:
             gate = None
@@ -370,11 +446,6 @@ class LandingNode(Node):
                 self.active = False
             report("idle", f" reason={gate}")
             return
-        mode = OffboardControlMode()
-        mode.timestamp = self.get_clock().now().nanoseconds // 1000
-        mode.velocity = True
-        self.mode.publish(mode)
-        timing.mark("heartbeat_publish")
         if not armed_offboard(self.status[1]):
             report("heartbeat_only", f" arming_state={self.status[1].arming_state}"
                    f" nav_state={self.status[1].nav_state}")
@@ -388,7 +459,7 @@ class LandingNode(Node):
             if not preserve_model and (self.last_frame is not None or self.descent_start is not None):
                 self.restart(keep_heading=True)
                 timing.mark("reset")
-            publish([0., 0.], 0.)
+            stage_command(ZERO_VELOCITY[:2], 0.)
             if preserve_model and not self.frame_hold:
                 self.model.record_hold()
                 self.frame_hold = True
@@ -398,12 +469,12 @@ class LandingNode(Node):
         if self.fault:
             timing.mark("flight_check")
             return hold("model_fault")
-        if self.land is None or now - self.land[0] > 1.5:
+        if self.land is None or now - self.land[0] > STATUS_TIMEOUT_S:
             timing.mark("flight_check")
             return hold("land_status_unavailable_or_stale")
         if self.land[1]:
             timing.mark("flight_check")
-            publish([0., 0.], 0.)
+            stage_command(ZERO_VELOCITY[:2], 0.)
             self.request_disarm(now)
             timing.mark("disarm_check")
             dwell = 0. if self.low_since is None else self.velocities[-1][0] - self.low_since
@@ -419,7 +490,7 @@ class LandingNode(Node):
         def terminal_command(height, height_source, frame):
             entry = not self.terminal
             self.terminal = True
-            publish([0., 0.], DESCENT_RATE)
+            stage_command(ZERO_VELOCITY[:2], DESCENT_RATE)
             measurements = self.terminal_measurements(now, frame)
             report("terminal_descent", f" height_m={height if height is not None else nan:.3f} source={height_source}"
                    f" terminal_entry={int(entry)}{measurements}")
@@ -467,7 +538,7 @@ class LandingNode(Node):
                 if self.range_height <= self.terminal_height and not self.terminal_aligned(self.model.states[0][1]):
                     down = 0.
                     self.descent_start = self.low_since = self.last_request = None
-            publish(xy, down)
+            stage_command(xy, down)
             report("repeat", f" command_ned_mps={self.command}")
             return
         velocity = self.paired(self.velocities, stamp)
@@ -491,9 +562,9 @@ class LandingNode(Node):
         at_handoff = approach_height <= self.terminal_height
         aligned = self.terminal_aligned(position) if at_handoff else True
 
-        def model_publish(xy, down):
+        def stage_model_command(xy, down):
             timing.mark("model_compute")
-            publish(xy, down if aligned else 0.)
+            stage_command(xy, down if aligned else 0.)
 
         try:
             if elapsed_frames > 2:
@@ -505,7 +576,7 @@ class LandingNode(Node):
                 self.pad_yaw = heading
             if self.descent_start is not None and at_handoff and aligned:
                 return terminal_command(approach_height, approach_source, frame)
-            self.model.step(stamp, position, velocity, model_publish, skipped_frame=elapsed_frames == 2,
+            self.model.step(stamp, position, velocity, stage_model_command, skipped_frame=elapsed_frames == 2,
                             speed_limit=speed_limit)
             timing.mark("model_commit")
             if np.isfinite(heading):
@@ -526,7 +597,7 @@ class LandingNode(Node):
             details = (f" position_ne_m={position.tolist()} velocity_ne_mps={velocity.tolist()}"
                        f" approach_height_m={approach_height:.3f} approach_source={approach_source}"
                        f" xy_limit_mps={speed_limit:.4f}"
-                       f" pad_height_m={pad[2]:.4f} setpoint_us={self.command_stamp_us}"
+                       f" pad_height_m={pad[2]:.4f}"
                        f" command_ned_mps={self.command} yaw_error_rad={yaw_error:.5f}")
             if self.model.pending is None:
                 report("warmup", details)
@@ -552,9 +623,12 @@ def main(args=None):
     rclpy.init(args=args)
     try:
         node = LandingNode()
+        executor = MultiThreadedExecutor(num_threads=2)
         try:
-            rclpy.spin(node)
+            executor.add_node(node)
+            executor.spin()
         finally:
+            executor.shutdown()
             node.destroy_node()
     finally:
         rclpy.shutdown()
