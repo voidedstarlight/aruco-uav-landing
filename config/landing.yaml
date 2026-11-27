@@ -23,7 +23,7 @@
 
     # Nominal mount orientation. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-    camera_offset_body_m: [-0.10, -0.0362, 0.0]  # PX4 body frame: 10 cm aft, 3.62 cm right (from mean landing error)
+    camera_offset_body_m: [-0.10, 0.0, 0.0]  # PX4 body frame: 10 cm aft, 3.62 cm right (from mean landing error)
     camera_fps: 8.0
     # Heights use the PX4 distance-to-ground or the aircraft-to-pad vertical
     # separation, measured from the vehicle reference point (not the gear).
