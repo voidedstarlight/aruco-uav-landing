@@ -24,6 +24,9 @@ COMMAND_TIMEOUT_S = 0.20
 STATUS_TIMEOUT_S = 1.5
 VELOCITY_TIMEOUT_S = 0.35
 LAND_CONFIRM_TIMEOUT_S = 1.0
+RETRY_CLIMB_SPEED_MPS = 0.30
+RETRY_HEIGHT_TOLERANCE_M = 0.03
+RETRY_SETTLED_SPEED_MPS = 0.05
 ZERO_VELOCITY = (0., 0., 0.)
 PX4_LANDING_MODES = (VehicleStatus.NAVIGATION_STATE_AUTO_LAND, VehicleStatus.NAVIGATION_STATE_DESCEND)
 
@@ -98,12 +101,19 @@ class LandingNode(Node):
         self.terminal_radius = param("terminal_entry_radius_m", 0.05)
         self.terminal_speed = param("terminal_entry_max_speed_mps", 0.05)
         self.terminal_dwell = param("terminal_entry_dwell_s", 0.40)
+        self.reject_height = param("reject_height_m", 0.30)
+        self.reject_radius = param("reject_radius_m", 0.20)
+        self.retry_climb = param("retry_climb_m", 1.0)
         if not (0 < self.terminal_height < self.taper_start < np.inf
                 and 0 < self.taper_floor <= MAX_XY_SPEED
                 and 0 < self.terminal_radius <= DESCENT_RADIUS
                 and 0 < self.terminal_speed <= MAX_XY_SPEED
                 and 0 < self.terminal_dwell < np.inf):
             raise ValueError("Invalid approach taper or terminal entry parameters")
+        if not (self.terminal_height <= self.reject_height < np.inf
+                and self.terminal_radius <= self.reject_radius < np.inf
+                and 0 < self.retry_climb < np.inf):
+            raise ValueError("Invalid landing rejection thresholds or retry climb")
         self.max_frame_age = param("max_frame_age_s", 0.330)
         if not np.isfinite(self.max_frame_age) or self.max_frame_age <= 0:
             raise ValueError("max_frame_age_s must be positive and finite")
@@ -129,6 +139,7 @@ class LandingNode(Node):
         self.command_pub = self.create_publisher(VehicleCommand, topic("in/vehicle_command", VehicleCommand), 1)
         self.status = self.land = None
         self.range_height = None
+        self.local_altitude = None  # (sample time, NED Z, estimator reset counter)
         self.velocities = deque(maxlen=128)
         self.velocity_down = nan
         self.attitudes = deque(maxlen=128)
@@ -136,6 +147,8 @@ class LandingNode(Node):
         self.seen = {}
         self.active = self.fault = False
         self.terminal = False
+        self.rejection_active = False
+        self.retry_target = None  # (NED Z target, estimator reset counter)
         self.land_request_at = None
         self.land_request_timed_out = False
         self.iteration = 0
@@ -206,6 +219,8 @@ class LandingNode(Node):
                     else:
                         self.get_logger().info(f"Land request ended with Offboard exit nav_state={msg.nav_state}")
                 self.terminal = False
+                self.rejection_active = False
+                self.retry_target = None
                 self.land_request_at = None
                 self.land_request_timed_out = False
             if not armed_offboard(msg) or msg.failsafe:
@@ -253,6 +268,11 @@ class LandingNode(Node):
         if stamp is None:
             return
         self.velocity_down = msg.vz
+        self.local_altitude = ((stamp, msg.z, msg.z_reset_counter)
+                               if msg.z_valid and np.isfinite(msg.z) else None)
+        if self.rejection_active and self.local_altitude is None:
+            with self.output_lock:
+                self.cached_command = None
         self.range_height = (msg.dist_bottom if msg.dist_bottom_valid and
                              np.isfinite(msg.dist_bottom) and msg.dist_bottom >= 0 else None)
         if self.descent_start is None or stamp <= self.descent_start or abs(msg.vz) > 0.05:
@@ -492,6 +512,8 @@ class LandingNode(Node):
             return hold("land_status_unavailable_or_stale")
         if self.land[1]:
             timing.mark("flight_check")
+            self.rejection_active = False
+            self.retry_target = None
             stage_command(ZERO_VELOCITY[:2], 0.)
             self.request_disarm(now)
             timing.mark("disarm_check")
@@ -499,6 +521,46 @@ class LandingNode(Node):
             report("landed", f" low_vz_dwell_s={dwell:.3f}")
             return
         timing.mark("flight_check")
+
+        def reject_approach(height, position):
+            error = np.linalg.norm(position)
+            if height >= self.reject_height or error <= self.reject_radius:
+                return False
+            self.restart(keep_heading=True)
+            self.rejection_active = True
+            if self.local_altitude is not None:
+                altitude_stamp, z, reset_counter = self.local_altitude
+                if monotonic() - altitude_stamp <= VELOCITY_TIMEOUT_S:
+                    self.retry_target = z - self.retry_climb, reset_counter
+            stage_command(ZERO_VELOCITY[:2], 0.)
+            report("landing_rejected", f" height_m={height:.3f} horizontal_error_m={error:.3f}")
+            return True
+
+        if self.rejection_active:
+            if self.local_altitude is None or now - self.local_altitude[0] > VELOCITY_TIMEOUT_S:
+                return hold("retry_altitude_unavailable_or_stale")
+            _, z, reset_counter = self.local_altitude
+            if self.retry_target is None:
+                # Local NED Z decreases when climbing.
+                self.retry_target = z - self.retry_climb, reset_counter
+            target_z, target_reset = self.retry_target
+            if reset_counter != target_reset:
+                return hold("retry_altitude_frame_reset")
+            remaining = z - target_z
+            if remaining <= RETRY_HEIGHT_TOLERANCE_M:
+                if abs(self.velocity_down) <= RETRY_SETTLED_SPEED_MPS:
+                    self.rejection_active = False
+                    self.retry_target = None
+                    self.restart(accept_after=now, keep_heading=True)
+                    stage_command(ZERO_VELOCITY[:2], 0.)
+                    report("retry_climb_complete", f" target_z_m={target_z:.3f} z_m={z:.3f}")
+                    return
+                down = 0.
+            else:
+                down = -min(RETRY_CLIMB_SPEED_MPS, remaining)
+            stage_command(ZERO_VELOCITY[:2], down)
+            report("retry_climb", f" target_z_m={target_z:.3f} z_m={z:.3f}")
+            return
 
         sequence, frame = self.camera.latest_pose_with_sequence()
         timing.mark("camera_read")
@@ -533,6 +595,8 @@ class LandingNode(Node):
         if stamp == self.last_frame:
             xy, down = self.command[:2], self.command[2]
             if self.range_height is not None:
+                if reject_approach(self.range_height, self.model.states[0][1]):
+                    return
                 limit = self.approach_speed_limit(self.range_height)
                 speed = np.linalg.norm(xy)
                 if speed > limit + 1e-6:
@@ -565,6 +629,8 @@ class LandingNode(Node):
         # Use contemporaneous vision when PX4 has no valid distance to ground.
         approach_height = self.range_height if self.range_height is not None else pad[2]
         approach_source = "dist_bottom" if self.range_height is not None else "marker_pose"
+        if reject_approach(approach_height, position):
+            return
         speed_limit = self.approach_speed_limit(approach_height)
         near_pad = approach_height <= self.terminal_height
         aligned = (0. < approach_height <= self.terminal_height

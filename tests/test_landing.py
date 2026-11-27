@@ -137,9 +137,10 @@ class TestLanding(unittest.TestCase):
         observe(12, .02, .02)
         observe(13, .02, .02)
         observe(14, None, .02)  # Marker loss breaks the validation interval.
-        for k in range(15, 18):
+        for k in range(15, 17):
             observe(k, .02, .02)
         node.command_pub.publish.assert_not_called()
+        observe(17, .02, .02)
         np.testing.assert_array_equal(observe(18, .02, .02), [0., 0., 0.])
         self.assertTrue(node.terminal)
         command = node.command_pub.publish.call_args.args[0]
@@ -159,13 +160,63 @@ class TestLanding(unittest.TestCase):
         node.range_height = .18
         node.command = [.24, .18, DESCENT_RATE]
         node.model.commands.appendleft(np.array(node.command[:2]))
-        node.model.states.appendleft((now, np.array([.25, 0.]), np.zeros(2)))
+        node.model.states.appendleft((now, np.array([.15, 0.]), np.zeros(2)))
         node.velocities.append((now, np.zeros(2)))
         node.camera.latest_pose_with_sequence.return_value = 3, (now, MagicMock())
         node.tick()
         np.testing.assert_allclose(node.command, [.04, .03, 0.])
         np.testing.assert_allclose(node.model.commands[0], node.command[:2])
         self.assertFalse(node.terminal)
+
+    def test_landing_rejection_climbs_one_metre_then_requires_a_new_pose(self):
+        node = self.make_node()
+        start = monotonic()
+        status = VehicleStatus(arming_state=VehicleStatus.ARMING_STATE_ARMED,
+                               nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        pose = PadPose(np.array([.21, 0., .31]), np.array([1., 0., 0.]))
+        local = VehicleLocalPosition(v_xy_valid=True, v_z_valid=True, z_valid=True,
+                                     dist_bottom_valid=True)
+        node.active = True
+
+        def cycle(offset, z, height, vz=0., sequence=1, frame=(start, pose)):
+            stamp = start + offset
+            node.status, node.land = (stamp, status), (stamp, False)
+            local.z, local.vz, local.dist_bottom = z, vz, height
+            with patch.object(node, "timestamp", return_value=stamp), patch(
+                    "aruco_uav_landing.landing.monotonic", return_value=stamp):
+                node.on_velocity(local)
+                node.attitudes.append((stamp, [1., 0., 0., 0.]))
+                node.camera.latest_pose_with_sequence.return_value = sequence, frame
+                node.tick()
+                node.publish_output()
+            return node.trajectory.publish.call_args.args[0].velocity
+
+        node.resets[type(local)] = (0, 0, 0, 0, 0)
+        cycle(0., -2., .301)
+        self.assertFalse(node.rejection_active)
+        # A fresh range sample crosses the floor while the last pose is still valid.
+        np.testing.assert_array_equal(cycle(.05, -2.02, .29), [0., 0., 0.])
+        self.assertTrue(node.rejection_active)
+        self.assertAlmostEqual(node.retry_target[0], -3.02)
+        node.command_pub.publish.assert_not_called()
+
+        np.testing.assert_allclose(cycle(.10, -2.02, .29, frame=None), [0., 0., -.30])
+        local.z_valid = False
+        np.testing.assert_array_equal(cycle(.20, -2.05, .32, frame=None), [0., 0., 0.])
+        local.z_valid = True
+        np.testing.assert_allclose(cycle(.30, -2.70, .98, frame=None), [0., 0., -.30])
+        np.testing.assert_array_equal(cycle(.40, -3.02, 1.29, vz=-.10, frame=None), [0., 0., 0.])
+        self.assertTrue(node.rejection_active)
+        np.testing.assert_array_equal(cycle(.50, -3.02, 1.29, frame=None), [0., 0., 0.])
+        self.assertFalse(node.rejection_active)
+        self.assertIsNone(node.retry_target)
+        self.assertFalse(node.model.states)
+
+        np.testing.assert_array_equal(cycle(.55, -3.02, 1.29, sequence=2, frame=(start + .49, pose)),
+                                      [0., 0., 0.])
+        self.assertFalse(node.model.states)
+        cycle(.60, -3.02, 1.29, sequence=3, frame=(start + .60, pose))
+        self.assertEqual(len(node.model.states), 1)
 
     def test_arming_offboard_loss_and_stale_vision(self):
         node = self.make_node()
