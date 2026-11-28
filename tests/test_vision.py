@@ -177,22 +177,23 @@ class TestSquarePose(TestCase):
         self.assertIn("attempts=8:rejected,14:accepted", camera.logger.info.call_args.args[0])
 
     def test_corner_handoffs_return_id8_centre_on_a_tilted_board(self):
-        camera = self.make_camera(marker_length_m=.254, nested_marker_id=14, corner_markers_enabled=True)
+        camera = self.make_camera(marker_length_m=.23076, nested_marker_id=14, corner_markers_enabled=True,
+                                  nested_marker_offset_xy_m=[0., -.10], corner_marker_gap_m=.002)
         self.addCleanup(camera.close)
         rotation = np.array([2.7, .24, -.31])
         pad = np.array([.012, -.019, .65])
         # Independent layout measured in mm, with the marker axes upright.
-        centres = {8: (0, 0), 14: (0, 0), 20: (-143.16, 143.16), 21: (143.16, 143.16),
-                   22: (143.16, -143.16), 23: (-143.16, -143.16)}
+        centres = {8: (0, 0), 14: (0, -100), 20: (-127.54, 127.54), 21: (127.54, 127.54),
+                   22: (127.54, -127.54), 23: (-127.54, -127.54)}
         pixels = {}
         for marker, (x, y) in centres.items():
-            half = 127. if marker == 8 else 10.16
+            half = 115.38 if marker == 8 else 10.16
             points = np.array([[x-half, y+half, 0], [x+half, y+half, 0],
                                [x+half, y-half, 0], [x-half, y-half, 0]]) / 1000.
             pixels[marker] = cv2.projectPoints(points, rotation, pad, camera.K, camera.D)[0]
         image = np.zeros((480, 640, 3), dtype=np.uint8)
         camera.detector = MagicMock()
-        for ids, expected in [([i], i) for i in (20, 21, 22, 23)] + [
+        for ids, expected in [([i], i) for i in (8, 14, 20, 21, 22, 23)] + [
                 ([22, 20, 14], 14), ([21, 8], 8), ([20, 20, 23], 23)]:
             with self.subTest(ids=ids):
                 camera.detector.detectMarkers.return_value = ([pixels[i] for i in ids], np.array(ids), [])

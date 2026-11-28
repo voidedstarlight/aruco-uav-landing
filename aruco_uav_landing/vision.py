@@ -58,7 +58,8 @@ class PadCamera:
             raise ValueError("Invalid camera intrinsics, acquisition settings or marker geometry")
         # IPPE_SQUARE requires this marker-centered order, matching ArUco's decoded corners.
         self.square = side / 2 * np.array([[-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0]])
-        # Both markers are concentric. Try the outer marker first for its wider corner spacing.
+        # Try the outer marker first for its wider corner spacing.
+        self.marker_centres = {}
         self.squares = {self.marker: self.square}
         inner = param("nested_marker_id", -1)  # Existing single-marker configs remain single-marker.
         inner_side = param("nested_marker_length_m", 0.02032)
@@ -66,7 +67,10 @@ class PadCamera:
             if not 0 <= inner < 50 or inner == self.marker or not np.isfinite(inner_side) or inner_side <= 0:
                 raise ValueError("Invalid nested marker ID or length")
             self.squares[inner] = self.square * (inner_side / side)
-        self.corner_centres = {}
+            offset_xy = np.asarray(param("nested_marker_offset_xy_m", [0., 0.]), dtype=float)
+            if offset_xy.shape != (2,) or not np.isfinite(offset_xy).all():
+                raise ValueError("Invalid nested marker offset in pad coordinates")
+            self.marker_centres[inner] = np.r_[offset_xy, 0.]
         if param("corner_markers_enabled", False):
             corner_side = param("corner_marker_length_m", 0.02032)
             gap = param("corner_marker_gap_m", 0.006)
@@ -79,7 +83,7 @@ class PadCamera:
                 if marker in self.squares:
                     raise ValueError(f"Corner marker ID {marker} is already in use")
                 self.squares[marker] = corner_square
-                self.corner_centres[marker] = np.array([x * offset, y * offset, 0.])
+                self.marker_centres[marker] = np.array([x * offset, y * offset, 0.])
         backend = param("aruco_detector", "opencv")
         self.detector = make_detector(backend)
         logger.info(f"Marker detector={backend} dictionary=DICT_4X4_50 acquisition_hz={fps:g}")
@@ -144,7 +148,7 @@ class PadCamera:
             target, matches = marker, count
             if count == 1:
                 pixels = corners[decoded.index(marker)].reshape(4, 2)
-                pose, outcome, details = self.solve_pose(square, pixels, timing, self.corner_centres.get(marker))
+                pose, outcome, details = self.solve_pose(square, pixels, timing, self.marker_centres.get(marker))
             else:
                 outcome, details = "ambiguous_target", ""
             attempts.append(f"{marker}:{outcome}")
@@ -162,7 +166,7 @@ class PadCamera:
                 timing.mark("debug_enqueue")
         return pose
 
-    def solve_pose(self, square, pixels, timing, corner_centre=None):
+    def solve_pose(self, square, pixels, timing, marker_centre=None):
         try:
             ok, r, t = cv2.solvePnP(square, pixels, self.K, self.D,
                                     flags=cv2.SOLVEPNP_IPPE_SQUARE)
@@ -183,14 +187,14 @@ class PadCamera:
         residual = projected.reshape(4, 2) - pixels
         rms = np.sqrt(np.mean(np.sum(residual**2, axis=1)))
         pad = t.ravel()
-        if corner_centre is not None:
+        if marker_centre is not None:
             # IPPE returns the small marker's centre. Translate back to ID 8's origin.
-            pad = pad - rotation @ corner_centre
+            pad = pad - rotation @ marker_centre
         accepted = min(depths) > 0 and pad[2] > 0 and rms <= self.rms_limit
         timing.mark("validate")
         details = (f" t_camera_m={t.ravel().tolist()} rvec_camera_rad={r.ravel().tolist()}"
                    f" reprojection_rms_px={rms:.4f} min_depth_m={min(depths):.4f}")
-        if corner_centre is not None:
+        if marker_centre is not None:
             details += f" pad_center_camera_m={pad.tolist()}"
         if accepted:
             return PadPose(pad, rotation[:, 1]), "accepted", details

@@ -142,15 +142,16 @@ def run(camera, squares, stats, writer):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path(__file__).resolve().parents[1] / "config/landing.yaml")
-    parser.add_argument("--outer-mm", type=float, default=254., help="ID 8 black-square side in mm")
-    parser.add_argument("--inner-mm", type=float, default=20.32, help="ID 14 black-square side in mm")
+    parser.add_argument("--outer-mm", type=float, help="Override ID 8 black-square side in mm")
+    parser.add_argument("--inner-mm", type=float, help="Override ID 14 black-square side in mm")
     parser.add_argument("--csv", type=Path, default=Path(f"marker_range_{time_ns()}.csv"),
                         help="New CSV file for raw detections (default: timestamped file in current directory)")
     args = parser.parse_args()
-    sizes = {8: args.outer_mm / 1000, 14: args.inner_mm / 1000}
+    params = yaml.safe_load(args.config.read_text())["/**"]["ros__parameters"]
+    sizes = {8: params["marker_length_m"] if args.outer_mm is None else args.outer_mm / 1000,
+             14: params.get("nested_marker_length_m", .02032) if args.inner_mm is None else args.inner_mm / 1000}
     if not all(np.isfinite(side) and side > 0 for side in sizes.values()):
         parser.error("Marker side lengths must be positive and finite")
-    params = yaml.safe_load(args.config.read_text())["/**"]["ros__parameters"]
     params["marker_length_m"] = sizes[8]
     params["aruco_detector"] = "aruco2"
     try:
