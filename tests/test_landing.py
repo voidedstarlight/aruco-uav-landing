@@ -169,6 +169,32 @@ class TestLanding(unittest.TestCase):
         np.testing.assert_allclose(node.model.commands[0], node.command[:2])
         self.assertFalse(node.terminal)
 
+    def test_disabled_alignment_hold_keeps_descending_before_terminal_entry(self):
+        node = self.make_node(terminal_alignment_hold_enabled=False)
+        start = monotonic()
+        status = VehicleStatus(arming_state=VehicleStatus.ARMING_STATE_ARMED,
+                               nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        pose = PadPose(np.array([.12, 0., .18]), np.array([1., 0., 0.]))
+        node.active = True
+
+        for sequence in (1, 2, 3):
+            stamp = start + sequence * node.period
+            node.status, node.land = (stamp, status), (stamp, False)
+            node.velocities.append((stamp, np.zeros(2)))
+            node.attitudes.append((stamp, [1., 0., 0., 0.]))
+            node.camera.latest_pose_with_sequence.return_value = sequence, (stamp, pose)
+            with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
+                node.tick()
+        self.assertAlmostEqual(node.command[2], DESCENT_RATE)
+
+        node.range_height = .17
+        with patch("aruco_uav_landing.landing.monotonic", return_value=stamp + .03):
+            node.tick()
+            node.publish_output()
+        self.assertAlmostEqual(node.trajectory.publish.call_args.args[0].velocity[2], DESCENT_RATE)
+        self.assertFalse(node.terminal)
+        node.command_pub.publish.assert_not_called()
+
     def test_disabled_land_handoff_finishes_terminal_descent_in_offboard(self):
         node = self.make_node(px4_land_handoff_enabled=False)
         start = monotonic()

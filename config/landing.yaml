@@ -34,6 +34,7 @@
     terminal_entry_radius_m: 0.05       # Horizontal distance from the pad centre.
     terminal_entry_max_speed_mps: 0.05 # Measured horizontal speed at handoff.
     terminal_entry_dwell_s: 0.40        # All gates must pass on consecutive fresh poses.
+    terminal_alignment_hold_enabled: false  # Set true to pause descent while terminal alignment settles.
     reject_height_m: 0.30               # Reject below this height if outside the reject radius.
     reject_radius_m: 0.20               # Horizontal distance from the pad centre.
     retry_climb_m: 1.0                   # Climb relative to local altitude before restarting.

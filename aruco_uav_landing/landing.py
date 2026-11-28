@@ -105,6 +105,7 @@ class LandingNode(Node):
         self.terminal_radius = param("terminal_entry_radius_m", 0.05)
         self.terminal_speed = param("terminal_entry_max_speed_mps", 0.05)
         self.terminal_dwell = param("terminal_entry_dwell_s", 0.40)
+        self.terminal_alignment_hold_enabled = param("terminal_alignment_hold_enabled", True)
         self.reject_height = param("reject_height_m", 0.30)
         self.reject_radius = param("reject_radius_m", 0.20)
         self.retry_climb = param("retry_climb_m", 1.0)
@@ -647,11 +648,11 @@ class LandingNode(Node):
                 if speed > limit + 1e-6:
                     xy = np.asarray(xy) * (limit / speed)
                     self.model.revise_command(xy)
-                if self.range_height <= self.terminal_height:
+                if self.range_height > self.terminal_height:
+                    self.handoff_since = None
+                elif self.terminal_alignment_hold_enabled:
                     down = 0.
                     self.descent_start = self.low_since = self.last_request = None
-                else:
-                    self.handoff_since = None
             if np.linalg.norm(self.velocities[-1][1]) > self.terminal_speed:
                 self.handoff_since = None
             stage_command(xy, down)
@@ -677,13 +678,13 @@ class LandingNode(Node):
         if reject_approach(approach_height, position):
             return
         speed_limit = self.approach_speed_limit(approach_height)
-        near_pad = approach_height <= self.terminal_height
+        hold_for_alignment = self.terminal_alignment_hold_enabled and approach_height <= self.terminal_height
         aligned = (0. < approach_height <= self.terminal_height
                    and self.terminal_aligned(position) and np.linalg.norm(velocity) <= self.terminal_speed)
 
         def stage_model_command(xy, down):
             timing.mark("model_compute")
-            stage_command(xy, 0. if near_pad else down)
+            stage_command(xy, 0. if hold_for_alignment else down)
 
         try:
             if elapsed_frames > 2:
