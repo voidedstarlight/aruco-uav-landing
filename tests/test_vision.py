@@ -108,7 +108,7 @@ class TestSquarePose(TestCase):
                 self.assertEqual(path.name, f"{stamp:.9f}_{label}.png")
             self.assertFalse(expected)
 
-    def test_capture_timing_matches_stored_frame_and_executed_stages(self):
+    def test_capture_logs_only_grab_fault_transitions(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         camera = self.make_camera(loss_frame_dir=tmp.name)
@@ -126,35 +126,33 @@ class TestSquarePose(TestCase):
         stamp, pose = camera.latest()
         self.assertIsNotNone(pose)
         self.assertEqual(camera.latest_with_sequence()[0], 1)
-        timing = camera.logger.info.call_args.args[0]
-        self.assertIn(f"camera_timing frame_s={stamp:.9f}", timing)
-        for field in ("grab_wait", "convert", "grayscale", "clahe", "detect", "select_target",
-                      "ippe", "validate", "vision_report", "store", "release", "retrieve_to_store"):
-            self.assertIn(f" {field}_ms=", timing)
+        camera.logger.info.assert_not_called()
 
         image.fill(255)
         grab.GetNumberOfSkippedImages.return_value = 2
         camera.capture_frame(cam, converter)
         self.assertEqual(camera.latest_with_sequence()[0], 4)
         self.assertIsNone(camera.latest()[1])
-        timing = camera.logger.info.call_args.args[0]
-        self.assertIn(" detect_ms=", timing)
-        self.assertNotIn(" ippe_ms=", timing)
+        camera.logger.info.assert_not_called()
 
         grab.GrabSucceeded.return_value = False
         grab.GetNumberOfSkippedImages.return_value = 0
         camera.capture_frame(cam, converter)
         self.assertIsNone(camera.latest()[1])
-        self.assertNotIn(" convert_ms=", camera.logger.info.call_args.args[0])
+        camera.logger.error.assert_called_once()
         self.assertEqual(grab.Release.call_count, 3)
 
         cam.RetrieveResult.return_value = None
         camera.capture_frame(cam, converter)
         self.assertIsNone(camera.latest())
         self.assertEqual(camera.latest_with_sequence()[0], 6)
-        timing = camera.logger.info.call_args.args[0]
-        self.assertIn(" grab_wait_ms=", timing)
-        self.assertNotIn(" frame_s=", timing)
+        camera.capture_frame(cam, converter)
+        self.assertEqual(camera.logger.error.call_count, 2)
+        self.assertEqual(camera.logger.error.call_args.args, ("Grab timeout",))
+        cam.RetrieveResult.return_value = grab
+        grab.GrabSucceeded.return_value = True
+        camera.capture_frame(cam, converter)
+        camera.logger.info.assert_called_once_with("Camera recovered")
 
     def test_nested_markers_share_metric_centre_and_prefer_valid_outer_pose(self):
         camera = self.make_camera(marker_length_m=.254, nested_marker_id=14, nested_marker_length_m=.02032)
@@ -165,16 +163,18 @@ class TestSquarePose(TestCase):
                   for marker, square in camera.squares.items()}
         camera.detector = MagicMock()
         image = np.zeros((480, 640, 3), dtype=np.uint8)
+        camera.solve_pose = MagicMock(wraps=camera.solve_pose)
         for ids, expected in [([14], 14), ([14, 8], 8), ([8, 8, 14], 14)]:
             camera.detector.detectMarkers.return_value = ([pixels[i] for i in ids], np.array(ids), [])
             np.testing.assert_allclose(camera.locate(image, 12.), translation, atol=1e-5)
-            self.assertIn(f"target={expected} matches=1 outcome=accepted", camera.logger.info.call_args.args[0])
+            self.assertIs(camera.solve_pose.call_args.args[0], camera.squares[expected])
 
         bad_outer = pixels[8].copy()
         bad_outer[0, 0] += [50., -45.]
         camera.detector.detectMarkers.return_value = ([bad_outer, pixels[14]], np.array([8, 14]), [])
         np.testing.assert_allclose(camera.locate(image, 13.), translation, atol=1e-5)
-        self.assertIn("attempts=8:rejected,14:accepted", camera.logger.info.call_args.args[0])
+        self.assertIs(camera.solve_pose.call_args_list[-2].args[0], camera.squares[8])
+        self.assertIs(camera.solve_pose.call_args.args[0], camera.squares[14])
 
     def test_corner_handoffs_return_id8_centre_on_a_tilted_board(self):
         camera = self.make_camera(marker_length_m=.23076, nested_marker_id=14, corner_markers_enabled=True,
@@ -193,6 +193,7 @@ class TestSquarePose(TestCase):
             pixels[marker] = cv2.projectPoints(points, rotation, pad, camera.K, camera.D)[0]
         image = np.zeros((480, 640, 3), dtype=np.uint8)
         camera.detector = MagicMock()
+        camera.solve_pose = MagicMock(wraps=camera.solve_pose)
         for ids, expected in [([i], i) for i in (8, 14, 20, 21, 22, 23)] + [
                 ([22, 20, 14], 14), ([21, 8], 8), ([20, 20, 23], 23)]:
             with self.subTest(ids=ids):
@@ -200,7 +201,7 @@ class TestSquarePose(TestCase):
                 pose = camera.locate_pose(image, 1.)
                 np.testing.assert_allclose(pose.centre_camera_m, pad, atol=1e-6)
                 np.testing.assert_allclose(pose.top_axis_camera, cv2.Rodrigues(rotation)[0][:, 1], atol=1e-6)
-                self.assertIn(f"target={expected} matches=1 outcome=accepted", camera.logger.info.call_args.args[0])
+                self.assertIs(camera.solve_pose.call_args.args[0], camera.squares[expected])
 
     def test_tilted_marker_translation(self):
         camera = self.make_camera()

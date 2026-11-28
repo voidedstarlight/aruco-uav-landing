@@ -1,5 +1,6 @@
 """Metric pad observations from the calibrated downward Basler camera."""
 from threading import Event, Lock, Thread
+from time import monotonic
 from typing import NamedTuple
 
 import cv2
@@ -7,7 +8,6 @@ import numpy as np
 from pypylon import pylon
 
 from .debug import DebugFrameWriter, MarkerLossWriter
-from .timing import StageTimings
 
 
 class PadPose(NamedTuple):
@@ -86,7 +86,7 @@ class PadCamera:
                 self.marker_centres[marker] = np.array([x * offset, y * offset, 0.])
         backend = param("aruco_detector", "opencv")
         self.detector = make_detector(backend)
-        logger.info(f"Marker detector={backend} dictionary=DICT_4X4_50 acquisition_hz={fps:g}")
+        self.camera_fault = None
         self.clahe = cv2.createCLAHE(1.0, (8, 8))
         self.lock = Lock()
         self.observation = None
@@ -121,69 +121,50 @@ class PadCamera:
             device.SetSerialNumber(self.serial)
         return pylon.InstantCamera(factory.CreateFirstDevice(device))
 
-    def locate(self, image, stamp=None, timing=None):
-        pose = self.locate_pose(image, stamp, timing)
+    def locate(self, image, stamp=None):
+        pose = self.locate_pose(image, stamp)
         return None if pose is None else pose.centre_camera_m
 
-    def locate_pose(self, image, stamp=None, timing=None):
-        if timing is None:
-            timing = StageTimings()
+    def locate_pose(self, image, stamp=None):
         if image.shape[1::-1] != self.size:
             raise ValueError("Image dimensions differ from calibrated ROI")
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        timing.mark("grayscale")
         gray = self.clahe.apply(gray)
-        timing.mark("clahe")
         corners, ids, _ = self.detector.detectMarkers(gray)
-        timing.mark("detect")
         decoded = [] if ids is None else ids.ravel().tolist()
-        timing.mark("select_target")
-        outcome, details, pose = "target_absent", "", None
-        target, matches = self.marker, 0
-        attempts = []
+        outcome, pose = "target_absent", None
         for marker, square in self.squares.items():
             count = decoded.count(marker)
             if not count:
                 continue
-            target, matches = marker, count
             if count == 1:
                 pixels = corners[decoded.index(marker)].reshape(4, 2)
-                pose, outcome, details = self.solve_pose(square, pixels, timing, self.marker_centres.get(marker))
+                pose, outcome = self.solve_pose(square, pixels, self.marker_centres.get(marker))
             else:
-                outcome, details = "ambiguous_target", ""
-            attempts.append(f"{marker}:{outcome}")
+                outcome = "ambiguous_target"
             if pose is not None:
                 break
 
         if stamp is not None:
-            self.logger.info(f"vision frame_s={stamp:.9f} ids={decoded} target={target} "
-                             f"matches={matches} outcome={outcome}{details} attempts={','.join(attempts)}")
-            timing.mark("vision_report")
             self.loss_frames.observe(image, stamp, outcome)
-            timing.mark("loss_capture")
             if decoded and pose is None:
                 self.rejected_frames.submit(image, stamp, outcome)
-                timing.mark("debug_enqueue")
         return pose
 
-    def solve_pose(self, square, pixels, timing, marker_centre=None):
+    def solve_pose(self, square, pixels, marker_centre=None):
         try:
             ok, r, t = cv2.solvePnP(square, pixels, self.K, self.D,
                                     flags=cv2.SOLVEPNP_IPPE_SQUARE)
-        except cv2.error as exc:
-            timing.mark("ippe")
-            return None, "solver_failed", f" error={exc}"
-        timing.mark("ippe")
+        except cv2.error:
+            return None, "solver_failed"
         if not ok or r is None or t is None or not np.isfinite(np.r_[r, t]).all():
-            timing.mark("validate")
-            return None, "solver_failed", ""
+            return None, "solver_failed"
         try:
             projected, _ = cv2.projectPoints(square, r, t, self.K, self.D)
             rotation = cv2.Rodrigues(r)[0]
             depths = square @ rotation[2] + t[2, 0]
-        except cv2.error as exc:
-            timing.mark("validate")
-            return None, "validation_failed", f" error={exc}"
+        except cv2.error:
+            return None, "validation_failed"
         residual = projected.reshape(4, 2) - pixels
         rms = np.sqrt(np.mean(np.sum(residual**2, axis=1)))
         pad = t.ravel()
@@ -191,14 +172,9 @@ class PadCamera:
             # IPPE returns the small marker's centre. Translate back to ID 8's origin.
             pad = pad - rotation @ marker_centre
         accepted = min(depths) > 0 and pad[2] > 0 and rms <= self.rms_limit
-        timing.mark("validate")
-        details = (f" t_camera_m={t.ravel().tolist()} rvec_camera_rad={r.ravel().tolist()}"
-                   f" reprojection_rms_px={rms:.4f} min_depth_m={min(depths):.4f}")
-        if marker_centre is not None:
-            details += f" pad_center_camera_m={pad.tolist()}"
         if accepted:
-            return PadPose(pad, rotation[:, 1]), "accepted", details
-        return None, "rejected", details
+            return PadPose(pad, rotation[:, 1]), "accepted"
+        return None, "rejected"
 
     def store(self, observation, skipped=0):
         with self.lock:
@@ -219,13 +195,22 @@ class PadCamera:
         with self.lock:
             return self.sequence, self.observation
 
+    def set_camera_fault(self, fault):
+        if fault != self.camera_fault:
+            self.camera_fault = fault
+            if fault is None:
+                self.logger.info("Camera recovered")
+            else:
+                self.logger.error(fault)
+
     def run(self):
         while not self.stop.is_set():
             try:
                 self.capture()
             except Exception as exc:
                 self.store(None)
-                self.logger.error(f"Basler acquisition: {exc}", throttle_duration_sec=5)
+                message = str(exc).partition("\n")[0] or type(exc).__name__
+                self.set_camera_fault(f"Camera: {message[:120]}")
                 self.stop.wait(1)
 
     def capture(self):
@@ -242,42 +227,27 @@ class PadCamera:
             cam.Close()
 
     def capture_frame(self, cam, converter):
-        timing = StageTimings()
         grab = None
-        stamp = stored = None
         try:
             grab = cam.RetrieveResult(250, pylon.TimeoutHandling_Return)
-            retrieved = timing.mark("grab_wait")
+            retrieved = monotonic()
             if grab is None:
                 self.store(None)
-                timing.mark("store")
-                self.logger.info("vision outcome=grab_timeout")
-                timing.mark("vision_report")
+                self.set_camera_fault("Grab timeout")
                 return
             # Host-side exposure midpoint estimate; USB transfer latency remains.
             stamp = retrieved - self.exposure / 2e6
             if grab.GrabSucceeded():
                 image = converter.Convert(grab).GetArray()
-                timing.mark("convert")
-                pose = self.locate_pose(image, stamp, timing)
+                pose = self.locate_pose(image, stamp)
+                self.set_camera_fault(None)
             else:
                 pose = None
-                self.logger.warning(f"vision frame_s={stamp:.9f} outcome=grab_failed code={grab.ErrorCode}")
-                timing.mark("vision_report")
+                self.set_camera_fault(f"Grab error {grab.ErrorCode}")
             self.store((stamp, pose), grab.GetNumberOfSkippedImages())
-            stored = timing.mark("store")
-        except Exception:
-            timing.mark("failed_stage")
-            raise
         finally:
             if grab is not None:
                 grab.Release()
-                timing.mark("release")
-            timing.mark("finish")
-            source = "" if stamp is None else f" frame_s={stamp:.9f}"
-            ready = "" if stored is None else (
-                f" stored_s={stored:.9f} retrieve_to_store_ms={(stored-retrieved)*1000:.3f}")
-            self.logger.info(f"camera_timing{source}{ready} {timing.fields()}")
 
     def close(self):
         self.stop.set()

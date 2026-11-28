@@ -1,5 +1,3 @@
-import json
-import re
 import unittest
 from threading import Event, Thread
 from time import monotonic
@@ -58,7 +56,7 @@ class TestLanding(unittest.TestCase):
         node.camera.latest_pose_with_sequence.return_value = (0, None)
         return node
 
-    def test_terminal_logs_signed_pad_error_and_live_velocity_through_marker_loss(self):
+    def test_steady_terminal_ticks_log_once_and_refresh_command(self):
         node = self.make_node()
         start = monotonic()
         node.active = True
@@ -74,33 +72,13 @@ class TestLanding(unittest.TestCase):
         pose = PadPose(np.array([-.02, .01, .15]), np.array([1., 0., 0.]))
         node.camera.latest_pose_with_sequence.return_value = 1, (start, pose)
 
-        def tick(offset, velocity):
-            node.velocities.append((start + offset, np.array(velocity)))
-            node.velocity_down = .08
-            with patch.object(node, "get_logger") as logger, patch(
-                    "aruco_uav_landing.landing.monotonic", return_value=start + offset):
-                node.tick()
-            return logger.return_value.info.call_args.args[0]
-
-        def vector(log, field):
-            return json.loads(re.search(rf"\b{field}=(\[[^\]]+\])", log)[1])
-
-        entry = tick(.05, [.04, -.02])
-        self.assertIn("action=land_pending", entry)
-        self.assertIn("pad_error_source=current_frame", entry)
-        np.testing.assert_allclose(vector(entry, "pad_error_xy_m"), [-.01, .02])
-        np.testing.assert_allclose(vector(entry, "velocity_pad_xy_mps"), [-.04, -.02])
-        self.assertIn("velocity_down_mps=0.0800", entry)
-        node.camera.latest_pose_with_sequence.return_value = 2, (start + .10, None)
-        missing = tick(.15, [-.3, .1])
-        self.assertIn("action=land_pending", missing)
-        self.assertIn("pose_status=no_pose", missing)
-        self.assertIn("pad_error_source=last_valid", missing)
-        self.assertIn("pad_pose_age_ms=150.0", missing)
-        np.testing.assert_allclose(vector(missing, "pad_error_xy_m"), [-.01, .02])
-        np.testing.assert_allclose(vector(missing, "velocity_pad_xy_mps"), [.3, .1])
-        node.restart()
-        self.assertIn("pad_error_source=unavailable", node.terminal_measurements(start + .15, None))
+        with patch.object(node, "get_logger") as logger:
+            for offset in (.05, .10, .15):
+                node.velocities.append((start + offset, np.zeros(2)))
+                with patch("aruco_uav_landing.landing.monotonic", return_value=start + offset):
+                    node.tick()
+                self.assertAlmostEqual(node.cached_command[0], start + offset + COMMAND_TIMEOUT_S)
+            logger.return_value.info.assert_called_once_with("land pending")
 
     def test_speed_taper_and_low_height_entry_gates(self):
         node = self.make_node()
@@ -503,7 +481,7 @@ class TestLanding(unittest.TestCase):
             node.attitudes.append((stamp, [1., 0., 0., 0.]))
             frame = None if height is None else (stamp, PadPose(np.array([.02, 0., height]),
                                                                 np.array([-1., 0., 0.])))
-            node.camera.latest_pose_with_sequence.return_value = node.iteration + 1, frame
+            node.camera.latest_pose_with_sequence.return_value = node.camera.latest_pose_with_sequence.call_count + 1, frame
             with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
                 node.tick()
                 node.publish_output()

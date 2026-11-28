@@ -1,4 +1,4 @@
-"""Save full-resolution camera frames for comparison with the vision log."""
+"""Save full-resolution camera frames on rejection or marker loss."""
 from pathlib import Path
 from queue import Full, Queue
 from threading import Thread
@@ -21,6 +21,7 @@ class DebugFrameWriter:
     def __init__(self, directory, logger):
         self.directory = Path(directory).expanduser() / uuid4().hex
         self.logger = logger
+        self.queue_full = False
         self.queue = Queue(maxsize=4)
         self.worker = Thread(target=self._write, daemon=True)
 
@@ -34,17 +35,24 @@ class DebugFrameWriter:
         try:
             self.queue.put_nowait((image, path))
         except Full:
-            self.logger.warning(f"Debug image queue full, skipped {path}")
+            if not self.queue_full:
+                self.logger.warning("Image queue full")
+            self.queue_full = True
+        else:
+            self.queue_full = False
 
     def _write(self):
+        write_failed = False
         while (item := self.queue.get()) is not None:
             image, path = item
             try:
                 save_image(image, path)
             except (OSError, cv2.error) as exc:
-                self.logger.error(f"Debug image write failed for {path}: {exc}")
+                if not write_failed:
+                    self.logger.error(f"Image write: {str(exc)[:120]}")
+                write_failed = True
             else:
-                self.logger.info(f"Saved debug image {path}")
+                write_failed = False
 
     def close(self):
         if self.worker.is_alive():
