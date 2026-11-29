@@ -6,15 +6,19 @@
 
 namespace py = pybind11;
 
-py::tuple detect_markers(py::array_t<unsigned char, py::array::c_style> image) {
+py::tuple detect_markers(py::array_t<unsigned char, py::array::c_style> image,
+                         double error_correction_rate, double max_erroneous_bits_in_border_rate) {
     if (image.ndim() != 2)
         throw py::value_error("Expected a contiguous grayscale image");
     cv::Mat gray(image.shape(0), image.shape(1), CV_8UC1, image.mutable_data());
+    cv::aruco2::DetectionParameters params;
+    params.errorCorrectionRate = error_correction_rate;
+    params.maxErroneousBitsInBorderRate = max_erroneous_bits_in_border_rate;
     std::vector<cv::aruco2::FiducialMarker> markers;
     {
         // Keep the ROS executor runnable while the camera worker is in native code.
         py::gil_scoped_release release;
-        markers = cv::aruco2::detectFiducialMarkers(gray, cv::aruco2::DICT_4X4_50);
+        markers = cv::aruco2::detectFiducialMarkers(gray, cv::aruco2::DICT_4X4_50, params);
     }
     py::list corners;
     if (markers.empty())
@@ -37,6 +41,9 @@ py::tuple detect_markers(py::array_t<unsigned char, py::array::c_style> image) {
 }
 
 PYBIND11_MODULE(aruco2_bench, m) {
-    m.def("detectMarkers", &detect_markers, py::arg("image").noconvert());
+    const cv::aruco2::DetectionParameters defaults;
+    m.def("detectMarkers", &detect_markers, py::arg("image").noconvert(),
+          py::arg("errorCorrectionRate") = defaults.errorCorrectionRate,
+          py::arg("maxErroneousBitsInBorderRate") = defaults.maxErroneousBitsInBorderRate);
     m.def("set_threads", &cv::setNumThreads);
 }

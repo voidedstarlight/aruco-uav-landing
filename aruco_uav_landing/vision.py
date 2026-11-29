@@ -1,6 +1,8 @@
 """Metric pad observations from the calibrated downward Basler camera."""
+from functools import partial
 from threading import Event, Lock, Thread
 from time import monotonic
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import cv2
@@ -25,7 +27,9 @@ def make_detector(backend):
                 f"shared libraries in the landing node's environment ({exc})"
             ) from exc
         aruco2_bench.set_threads(cv2.getNumThreads())
-        return aruco2_bench
+        detect = partial(aruco2_bench.detectMarkers, errorCorrectionRate=0.6,
+                         maxErroneousBitsInBorderRate=0.35)
+        return SimpleNamespace(detectMarkers=detect)
     if backend == "opencv":
         params = cv2.aruco.DetectorParameters()
         params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
