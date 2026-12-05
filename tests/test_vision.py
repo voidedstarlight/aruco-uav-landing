@@ -180,7 +180,7 @@ class TestSquarePose(TestCase):
         self.assertIs(camera.solve_pose.call_args_list[-2].args[0], camera.squares[8])
         self.assertIs(camera.solve_pose.call_args.args[0], camera.squares[14])
 
-    def test_pad_origin_and_marker_median_on_a_tilted_board(self):
+    def test_pad_origin_and_marker_positions_on_a_tilted_board(self):
         camera = self.make_camera(marker_length_m=.23076, nested_marker_id=14, corner_markers_enabled=True,
                                   nested_marker_offset_xy_m=[0., -.10], corner_marker_gap_m=.002)
         self.addCleanup(camera.close)
@@ -212,6 +212,10 @@ class TestSquarePose(TestCase):
                     np.testing.assert_array_equal(call.args[1], pixels[marker].reshape(4, 2))
                 marker_positions = [pad + rotation_matrix @ np.r_[centres[i], 0] / 1000.
                                     for i in estimated]
+                located = camera.locate_marker_positions(image)
+                self.assertEqual(located.keys(), set(estimated))
+                for marker, position in zip(estimated, marker_positions):
+                    np.testing.assert_allclose(located[marker], position, atol=1e-6)
                 np.testing.assert_allclose(camera.locate_marker_median(image),
                                            np.median(marker_positions, axis=0), atol=1e-6)
 

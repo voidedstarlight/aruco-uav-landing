@@ -132,10 +132,10 @@ class PadCamera:
         poses, decoded, outcome = self._detect_poses(image, self.marker_centres)
         pose = None
         if poses:
-            pose, outcome = poses[0], "accepted"
+            pose, outcome = poses[0][1], "accepted"
             if len(poses) > 1:
                 # Each estimate already refers to the common pad origin.
-                centre, top = np.median(poses, axis=0)
+                centre, top = np.median([pose for _, pose in poses], axis=0)
                 length = np.linalg.norm(top)
                 # Opposing directions can cancel while the centre is still usable.
                 top = top / length if length > 1e-6 else np.full(3, np.nan)
@@ -147,12 +147,17 @@ class PadCamera:
                 self.rejected_frames.submit(image, stamp, outcome)
         return pose
 
+    def locate_marker_positions(self, image):
+        """Return valid marker centres by ID in camera metres."""
+        poses, _, _ = self._detect_poses(image, {})
+        return {marker: pose.centre_camera_m for marker, pose in poses}
+
     def locate_marker_median(self, image):
         """Return the coordinate-wise median of valid marker centres in camera metres."""
-        poses, _, _ = self._detect_poses(image, {})
-        if not poses:
+        centres = self.locate_marker_positions(image)
+        if not centres:
             return None
-        return np.median([pose.centre_camera_m for pose in poses], axis=0)
+        return np.median(list(centres.values()), axis=0)
 
     def _detect_poses(self, image, marker_centres):
         if image.shape[1::-1] != self.size:
@@ -173,7 +178,7 @@ class PadCamera:
                 outcome = "ambiguous_target"
                 continue
             if pose is not None:
-                poses.append(pose)
+                poses.append((marker, pose))
         return poses, decoded, outcome
 
     def solve_pose(self, square, pixels, marker_centre=None):
