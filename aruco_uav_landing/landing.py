@@ -94,23 +94,14 @@ class LandingNode(Node):
         self.terminal_height = param("terminal_height_m", 0.20)
         self.taper_start = param("xy_taper_start_height_m", 1.0)
         self.taper_floor = param("xy_taper_min_speed_mps", 0.05)
-        self.terminal_radius = param("terminal_entry_radius_m", 0.05)
-        self.terminal_speed = param("terminal_entry_max_speed_mps", 0.05)
-        self.terminal_dwell = param("terminal_entry_dwell_s", 0.40)
-        self.terminal_alignment_hold_enabled = param("terminal_alignment_hold_enabled", True)
-        self.reject_height = param("reject_height_m", 0.30)
-        self.reject_radius = param("reject_radius_m", 0.20)
+        self.terminal_radius = param("terminal_entry_radius_m", 0.04)
         self.retry_climb = param("retry_climb_m", 1.0)
         if not (0 < self.terminal_height < self.taper_start < np.inf
                 and 0 < self.taper_floor <= MAX_XY_SPEED
-                and 0 < self.terminal_radius <= DESCENT_RADIUS
-                and 0 < self.terminal_speed <= MAX_XY_SPEED
-                and 0 < self.terminal_dwell < np.inf):
+                and 0 < self.terminal_radius <= DESCENT_RADIUS):
             raise ValueError("Invalid approach taper or terminal entry parameters")
-        if not (self.terminal_height <= self.reject_height < np.inf
-                and self.terminal_radius <= self.reject_radius < np.inf
-                and 0 < self.retry_climb < np.inf):
-            raise ValueError("Invalid landing rejection thresholds or retry climb")
+        if not 0 < self.retry_climb < np.inf:
+            raise ValueError("Invalid retry climb")
         self.max_frame_age = param("max_frame_age_s", 0.330)
         if not np.isfinite(self.max_frame_age) or self.max_frame_age <= 0:
             raise ValueError("max_frame_age_s must be positive and finite")
@@ -176,7 +167,6 @@ class LandingNode(Node):
         if not self.terminal:
             self.descent_start = None
         self.low_since = self.last_request = None
-        self.handoff_since = None
         self.close_camera_frames = 0
         self.last_close_frame = None
         self.accept_after = monotonic() if accept_after is None else accept_after
@@ -385,10 +375,6 @@ class LandingNode(Node):
         t = np.clip((height - self.terminal_height) / (self.taper_start - self.terminal_height), 0., 1.)
         return self.taper_floor + (MAX_XY_SPEED - self.taper_floor) * t**2 * (3. - 2. * t)
 
-    def terminal_aligned(self, position):
-        return (np.linalg.norm(position) <= self.terminal_radius
-                and np.linalg.norm(self.velocities[-1][1]) <= self.terminal_speed)
-
     def terminal_down_command(self, now, sequence, frame):
         if self.close_camera_frames >= CLOSE_CAMERA_FRAMES:
             return CLOSE_DESCENT_RATE_MPS
@@ -431,7 +417,6 @@ class LandingNode(Node):
             self.output_interrupted = False
         if interrupted:
             self.command = list(ZERO_VELOCITY)
-            self.handoff_since = None
             if not self.terminal and not self.frame_hold:
                 self.model.record_hold()
                 self.frame_hold = True
@@ -478,7 +463,6 @@ class LandingNode(Node):
             self.active = True
 
         def hold(reason, *, preserve_model=False):
-            self.handoff_since = None
             if not preserve_model and (self.last_frame is not None or self.descent_start is not None):
                 self.restart(keep_heading=True)
             stage_command(ZERO_VELOCITY[:2], 0.)
@@ -499,20 +483,6 @@ class LandingNode(Node):
             self.request_disarm(now)
             finish("landed")
             return
-
-        def reject_approach(height, position):
-            error = np.linalg.norm(position)
-            if height >= self.reject_height or error <= self.reject_radius:
-                return False
-            self.restart(keep_heading=True)
-            self.rejection_active = True
-            if self.local_altitude is not None:
-                altitude_stamp, z, reset_counter = self.local_altitude
-                if monotonic() - altitude_stamp <= VELOCITY_TIMEOUT_S:
-                    self.retry_target = z - self.retry_climb, reset_counter
-            stage_command(ZERO_VELOCITY[:2], 0.)
-            finish("retry rejected")
-            return True
 
         if self.rejection_active:
             if self.local_altitude is None or now - self.local_altitude[0] > VELOCITY_TIMEOUT_S:
@@ -563,6 +533,45 @@ class LandingNode(Node):
                         and now - self.last_frame <= self.max_frame_age + self.period)
             return hold(reason, preserve_model=preserve)
 
+        def decide_low_approach(height, position, stamp):
+            # Match the precision of PX4's float32 distance estimate at the boundary.
+            height_limit = (float(np.float32(self.terminal_height))
+                            if self.range_height is not None else self.terminal_height)
+            if height > height_limit:
+                return False
+
+            request_time = monotonic()
+            input_deadline = min(now + COMMAND_TIMEOUT_S, stamp + self.max_frame_age,
+                                 self.status[0] + STATUS_TIMEOUT_S, self.land[0] + STATUS_TIMEOUT_S,
+                                 self.velocities[-1][0] + VELOCITY_TIMEOUT_S)
+            if request_time >= input_deadline:
+                hold_for_frame("stale_low_approach_inputs")
+                return True
+
+            if np.linalg.norm(position) > self.terminal_radius:
+                self.restart(keep_heading=True)
+                self.rejection_active = True
+                if self.local_altitude is not None:
+                    altitude_stamp, z, reset_counter = self.local_altitude
+                    if request_time - altitude_stamp <= VELOCITY_TIMEOUT_S:
+                        self.retry_target = z - self.retry_climb, reset_counter
+                stage_command(ZERO_VELOCITY[:2], 0.)
+                finish("retry rejected")
+                return True
+
+            self.terminal = True
+            if self.px4_land_handoff_enabled:
+                self.land_request_at = request_time
+                stage_command(ZERO_VELOCITY[:2], 0.)
+                finish("land pending")
+                self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND, current_position=True)
+            else:
+                self.descent_start = request_time
+                down = self.terminal_down_command(request_time, sequence, frame)
+                stage_command(ZERO_VELOCITY[:2], down)
+                finish("terminal descent")
+            return True
+
         if frame is None or frame[1] is None:
             return hold_for_frame("no_valid_pose")
         if frame[0] < self.accept_after:
@@ -573,20 +582,13 @@ class LandingNode(Node):
         if stamp == self.last_frame:
             xy, down = self.command[:2], self.command[2]
             if self.range_height is not None:
-                if reject_approach(self.range_height, self.model.states[0][1]):
+                if decide_low_approach(self.range_height, self.model.states[0][1], stamp):
                     return
                 limit = self.approach_speed_limit(self.range_height)
                 speed = np.linalg.norm(xy)
                 if speed > limit + 1e-6:
                     xy = np.asarray(xy) * (limit / speed)
                     self.model.revise_command(xy)
-                if self.range_height > self.terminal_height:
-                    self.handoff_since = None
-                elif self.terminal_alignment_hold_enabled:
-                    down = 0.
-                    self.descent_start = self.low_since = self.last_request = None
-            if np.linalg.norm(self.velocities[-1][1]) > self.terminal_speed:
-                self.handoff_since = None
             stage_command(xy, down)
             finish()
             return
@@ -602,52 +604,18 @@ class LandingNode(Node):
             return hold_for_frame(str(exc))
         # Use contemporaneous vision when PX4 has no valid distance to ground.
         approach_height = self.range_height if self.range_height is not None else pad[2]
-        if reject_approach(approach_height, position):
+        if np.isfinite(heading):
+            self.pad_yaw = heading
+        if decide_low_approach(approach_height, position, stamp):
             return
         speed_limit = self.approach_speed_limit(approach_height)
-        hold_for_alignment = self.terminal_alignment_hold_enabled and approach_height <= self.terminal_height
-        aligned = (0. < approach_height <= self.terminal_height
-                   and self.terminal_aligned(position) and np.linalg.norm(velocity) <= self.terminal_speed)
-
-        def stage_model_command(xy, down):
-            stage_command(xy, 0. if hold_for_alignment else down)
 
         try:
             if elapsed_frames > 2:
                 # Two or more observations passed between control reads. This
                 # fresh frame can be the first sample of the new warmup.
                 self.restart(accept_after=stamp, keep_heading=True)
-            if np.isfinite(heading):
-                self.pad_yaw = heading
-            frame_gap = self.last_frame is not None and stamp - self.last_frame > 1.5 * self.period
-            if elapsed_frames > 1 or frame_gap or not aligned:
-                self.handoff_since = None
-            if aligned and self.handoff_since is None:
-                self.handoff_since = stamp
-            if self.handoff_since is not None and stamp - self.handoff_since >= self.terminal_dwell:
-                request_time = monotonic()
-                input_deadline = min(now + COMMAND_TIMEOUT_S, stamp + self.max_frame_age,
-                                     self.status[0] + STATUS_TIMEOUT_S, self.land[0] + STATUS_TIMEOUT_S,
-                                     self.velocities[-1][0] + VELOCITY_TIMEOUT_S)
-                if request_time >= input_deadline:
-                    return hold_for_frame("stale_land_handoff_inputs")
-                self.terminal = True
-                # Drop any queued lateral approach command at terminal entry.
-                with self.output_lock:
-                    self.cached_command = None
-                if self.px4_land_handoff_enabled:
-                    self.land_request_at = request_time
-                    stage_command(ZERO_VELOCITY[:2], 0.)
-                    self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND, current_position=True)
-                    action = "land pending"
-                else:
-                    self.descent_start = request_time
-                    down = self.terminal_down_command(request_time, sequence, frame)
-                    stage_command(ZERO_VELOCITY[:2], down)
-                    action = "terminal descent"
-                finish(action)
-                return
-            self.model.step(stamp, position, velocity, stage_model_command, skipped_frame=elapsed_frames == 2,
+            self.model.step(stamp, position, velocity, stage_command, skipped_frame=elapsed_frames == 2,
                             speed_limit=speed_limit)
             if self.command[2] > 0:
                 if self.descent_start is None:
