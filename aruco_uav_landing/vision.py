@@ -14,7 +14,7 @@ from .debug import DebugFrameWriter, MarkerLossWriter
 
 class PadPose(NamedTuple):
     centre_camera_m: np.ndarray
-    top_axis_camera: np.ndarray  # Unit vector towards the printed top edge (marker +Y).
+    top_axis_camera: np.ndarray  # Unit vector towards the printed top edge, or NaN if indeterminate.
 
 
 def make_detector(backend):
@@ -62,7 +62,6 @@ class PadCamera:
             raise ValueError("Invalid camera intrinsics, acquisition settings or marker geometry")
         # IPPE_SQUARE requires this marker-centered order, matching ArUco's decoded corners.
         self.square = side / 2 * np.array([[-1, 1, 0], [1, 1, 0], [1, -1, 0], [-1, -1, 0]])
-        # Try the outer marker first for its wider corner spacing.
         self.marker_centres = {}
         self.squares = {self.marker: self.square}
         inner = param("nested_marker_id", -1)  # Existing single-marker configs remain single-marker.
@@ -136,7 +135,7 @@ class PadCamera:
         gray = self.clahe.apply(gray)
         corners, ids, _ = self.detector.detectMarkers(gray)
         decoded = [] if ids is None else ids.ravel().tolist()
-        outcome, pose = "target_absent", None
+        outcome, poses = "target_absent", []
         for marker, square in self.squares.items():
             count = decoded.count(marker)
             if not count:
@@ -146,8 +145,20 @@ class PadCamera:
                 pose, outcome = self.solve_pose(square, pixels, self.marker_centres.get(marker))
             else:
                 outcome = "ambiguous_target"
+                continue
             if pose is not None:
-                break
+                poses.append(pose)
+
+        pose = None
+        if poses:
+            pose, outcome = poses[0], "accepted"
+            if len(poses) > 1:
+                # Each estimate already refers to the common pad origin.
+                centre, top = np.median(poses, axis=0)
+                length = np.linalg.norm(top)
+                # Opposing directions can cancel while the centre is still usable.
+                top = top / length if length > 1e-6 else np.full(3, np.nan)
+                pose = PadPose(centre, top)
 
         if stamp is not None:
             self.loss_frames.observe(image, stamp, outcome)

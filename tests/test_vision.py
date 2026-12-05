@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
 
-from aruco_uav_landing.vision import PadCamera
+from aruco_uav_landing.vision import PadCamera, PadPose
 
 
 class TestSquarePose(TestCase):
@@ -154,8 +154,9 @@ class TestSquarePose(TestCase):
         camera.capture_frame(cam, converter)
         camera.logger.info.assert_called_once_with("Camera recovered")
 
-    def test_nested_markers_share_metric_centre_and_prefer_valid_outer_pose(self):
+    def test_nested_markers_share_metric_centre(self):
         camera = self.make_camera(marker_length_m=.254, nested_marker_id=14, nested_marker_length_m=.02032)
+        self.addCleanup(camera.close)
         translation = np.array([.03, -.02, .55])
         rotation = np.array([2.8, .15, -.2])
         pixels = {marker: cv2.projectPoints(square, rotation, translation, camera.K, camera.D)[0]
@@ -164,10 +165,13 @@ class TestSquarePose(TestCase):
         camera.detector = MagicMock()
         image = np.zeros((480, 640, 3), dtype=np.uint8)
         camera.solve_pose = MagicMock(wraps=camera.solve_pose)
-        for ids, expected in [([14], 14), ([14, 8], 8), ([8, 8, 14], 14)]:
+        for ids, estimated in [([14], [14]), ([14, 8], [8, 14]), ([8, 8, 14], [14])]:
+            camera.solve_pose.reset_mock()
             camera.detector.detectMarkers.return_value = ([pixels[i] for i in ids], np.array(ids), [])
             np.testing.assert_allclose(camera.locate(image, 12.), translation, atol=1e-5)
-            self.assertIs(camera.solve_pose.call_args.args[0], camera.squares[expected])
+            self.assertEqual(camera.solve_pose.call_count, len(estimated))
+            for call, marker in zip(camera.solve_pose.call_args_list, estimated):
+                self.assertIs(call.args[0], camera.squares[marker])
 
         bad_outer = pixels[8].copy()
         bad_outer[0, 0] += [50., -45.]
@@ -194,14 +198,52 @@ class TestSquarePose(TestCase):
         image = np.zeros((480, 640, 3), dtype=np.uint8)
         camera.detector = MagicMock()
         camera.solve_pose = MagicMock(wraps=camera.solve_pose)
-        for ids, expected in [([i], i) for i in (8, 14, 20, 21, 22, 23)] + [
-                ([22, 20, 14], 14), ([21, 8], 8), ([20, 20, 23], 23)]:
+        for ids in [[i] for i in centres] + [list(centres), [22, 20, 14], [21, 8], [20, 20, 23]]:
             with self.subTest(ids=ids):
+                camera.solve_pose.reset_mock()
                 camera.detector.detectMarkers.return_value = ([pixels[i] for i in ids], np.array(ids), [])
                 pose = camera.locate_pose(image, 1.)
                 np.testing.assert_allclose(pose.centre_camera_m, pad, atol=1e-6)
                 np.testing.assert_allclose(pose.top_axis_camera, cv2.Rodrigues(rotation)[0][:, 1], atol=1e-6)
-                self.assertIs(camera.solve_pose.call_args.args[0], camera.squares[expected])
+                estimated = [i for i in centres if ids.count(i) == 1]
+                self.assertEqual(camera.solve_pose.call_count, len(estimated))
+                for call, marker in zip(camera.solve_pose.call_args_list, estimated):
+                    np.testing.assert_array_equal(call.args[1], pixels[marker].reshape(4, 2))
+
+    def test_median_uses_each_accepted_pad_pose(self):
+        camera = self.make_camera(nested_marker_id=14, corner_markers_enabled=True)
+        self.addCleanup(camera.close)
+        camera.detector = MagicMock()
+        camera.loss_frames = MagicMock()
+        camera.rejected_frames = MagicMock()
+        camera.detector.detectMarkers.return_value = (
+            np.zeros((7, 4, 2)), np.array([8, 14, 20, 21, 22, 22, 7]), [])
+        image = np.zeros((480, 640, 3), dtype=np.uint8)
+        with patch.object(camera, "solve_pose", side_effect=[
+                (PadPose([.10, .05, .70], [.6, .8, 0.]), "accepted"),
+                (PadPose([.01, -.03, .60], [0., .6, .8]), "accepted"),
+                (PadPose([.02, .04, .65], [.8, 0., .6]), "accepted"),
+                (None, "rejected"),
+        ]) as solve:
+            pose = camera.locate_pose(image, 1.)
+        self.assertEqual(solve.call_count, 4)
+        np.testing.assert_allclose(pose.centre_camera_m, [.02, .04, .65])
+        np.testing.assert_allclose(pose.top_axis_camera, np.full(3, 1 / np.sqrt(3)))
+        self.assertEqual(camera.loss_frames.observe.call_args.args[2], "accepted")
+        camera.rejected_frames.submit.assert_not_called()
+
+    def test_opposing_top_axes_preserve_the_median_centre(self):
+        camera = self.make_camera(nested_marker_id=14)
+        self.addCleanup(camera.close)
+        camera.detector = MagicMock()
+        camera.detector.detectMarkers.return_value = (np.zeros((2, 4, 2)), np.array([8, 14]), [])
+        with patch.object(camera, "solve_pose", side_effect=[
+                (PadPose([.02, .06, .50], [0., 1., 0.]), "accepted"),
+                (PadPose([.04, .02, .60], [0., -1., 0.]), "accepted"),
+        ]):
+            pose = camera.locate_pose(np.zeros((480, 640, 3), dtype=np.uint8))
+        np.testing.assert_allclose(pose.centre_camera_m, [.03, .04, .55])
+        self.assertTrue(np.isnan(pose.top_axis_camera).all())
 
     def test_tilted_marker_translation(self):
         camera = self.make_camera()
