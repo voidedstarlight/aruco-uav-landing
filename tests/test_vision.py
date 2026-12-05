@@ -180,7 +180,7 @@ class TestSquarePose(TestCase):
         self.assertIs(camera.solve_pose.call_args_list[-2].args[0], camera.squares[8])
         self.assertIs(camera.solve_pose.call_args.args[0], camera.squares[14])
 
-    def test_corner_handoffs_return_id8_centre_on_a_tilted_board(self):
+    def test_pad_origin_and_marker_median_on_a_tilted_board(self):
         camera = self.make_camera(marker_length_m=.23076, nested_marker_id=14, corner_markers_enabled=True,
                                   nested_marker_offset_xy_m=[0., -.10], corner_marker_gap_m=.002)
         self.addCleanup(camera.close)
@@ -198,17 +198,22 @@ class TestSquarePose(TestCase):
         image = np.zeros((480, 640, 3), dtype=np.uint8)
         camera.detector = MagicMock()
         camera.solve_pose = MagicMock(wraps=camera.solve_pose)
+        rotation_matrix = cv2.Rodrigues(rotation)[0]
         for ids in [[i] for i in centres] + [list(centres), [22, 20, 14], [21, 8], [20, 20, 23]]:
             with self.subTest(ids=ids):
                 camera.solve_pose.reset_mock()
                 camera.detector.detectMarkers.return_value = ([pixels[i] for i in ids], np.array(ids), [])
                 pose = camera.locate_pose(image, 1.)
                 np.testing.assert_allclose(pose.centre_camera_m, pad, atol=1e-6)
-                np.testing.assert_allclose(pose.top_axis_camera, cv2.Rodrigues(rotation)[0][:, 1], atol=1e-6)
+                np.testing.assert_allclose(pose.top_axis_camera, rotation_matrix[:, 1], atol=1e-6)
                 estimated = [i for i in centres if ids.count(i) == 1]
                 self.assertEqual(camera.solve_pose.call_count, len(estimated))
                 for call, marker in zip(camera.solve_pose.call_args_list, estimated):
                     np.testing.assert_array_equal(call.args[1], pixels[marker].reshape(4, 2))
+                marker_positions = [pad + rotation_matrix @ np.r_[centres[i], 0] / 1000.
+                                    for i in estimated]
+                np.testing.assert_allclose(camera.locate_marker_median(image),
+                                           np.median(marker_positions, axis=0), atol=1e-6)
 
     def test_median_uses_each_accepted_pad_pose(self):
         camera = self.make_camera(nested_marker_id=14, corner_markers_enabled=True)

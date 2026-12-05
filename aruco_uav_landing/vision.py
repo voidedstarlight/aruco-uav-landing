@@ -129,26 +129,7 @@ class PadCamera:
         return None if pose is None else pose.centre_camera_m
 
     def locate_pose(self, image, stamp=None):
-        if image.shape[1::-1] != self.size:
-            raise ValueError("Image dimensions differ from calibrated ROI")
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        gray = self.clahe.apply(gray)
-        corners, ids, _ = self.detector.detectMarkers(gray)
-        decoded = [] if ids is None else ids.ravel().tolist()
-        outcome, poses = "target_absent", []
-        for marker, square in self.squares.items():
-            count = decoded.count(marker)
-            if not count:
-                continue
-            if count == 1:
-                pixels = corners[decoded.index(marker)].reshape(4, 2)
-                pose, outcome = self.solve_pose(square, pixels, self.marker_centres.get(marker))
-            else:
-                outcome = "ambiguous_target"
-                continue
-            if pose is not None:
-                poses.append(pose)
-
+        poses, decoded, outcome = self._detect_poses(image, self.marker_centres)
         pose = None
         if poses:
             pose, outcome = poses[0], "accepted"
@@ -165,6 +146,35 @@ class PadCamera:
             if decoded and pose is None:
                 self.rejected_frames.submit(image, stamp, outcome)
         return pose
+
+    def locate_marker_median(self, image):
+        """Return the coordinate-wise median of valid marker centres in camera metres."""
+        poses, _, _ = self._detect_poses(image, {})
+        if not poses:
+            return None
+        return np.median([pose.centre_camera_m for pose in poses], axis=0)
+
+    def _detect_poses(self, image, marker_centres):
+        if image.shape[1::-1] != self.size:
+            raise ValueError("Image dimensions differ from calibrated ROI")
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        gray = self.clahe.apply(gray)
+        corners, ids, _ = self.detector.detectMarkers(gray)
+        decoded = [] if ids is None else ids.ravel().tolist()
+        outcome, poses = "target_absent", []
+        for marker, square in self.squares.items():
+            count = decoded.count(marker)
+            if not count:
+                continue
+            if count == 1:
+                pixels = corners[decoded.index(marker)].reshape(4, 2)
+                pose, outcome = self.solve_pose(square, pixels, marker_centres.get(marker))
+            else:
+                outcome = "ambiguous_target"
+                continue
+            if pose is not None:
+                poses.append(pose)
+        return poses, decoded, outcome
 
     def solve_pose(self, square, pixels, marker_centre=None):
         try:
