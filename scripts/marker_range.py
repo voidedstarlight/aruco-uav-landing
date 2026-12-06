@@ -44,18 +44,14 @@ class Coverage:
 
 
 def measure_frame(camera, image, squares, stats):
-    if image.shape[1::-1] != camera.size:
-        raise ValueError("Image dimensions differ from calibrated ROI")
-    gray = camera.clahe.apply(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+    enhanced, gray = camera.prepare_marker_images(image)
     started = perf_counter_ns()
-    corners, ids, _ = camera.detector.detectMarkers(gray)
+    corners, decoded = camera.detect_markers(enhanced, gray, squares)
     detection_ms = (perf_counter_ns() - started) / 1e6
     rows = []
-    if ids is None:
-        return rows
     for marker, square in squares.items():
-        matches = np.flatnonzero(ids.ravel() == marker)
-        if not len(matches):
+        matches = [index for index, decoded_id in enumerate(decoded) if decoded_id == marker]
+        if not matches:
             continue
         stats[marker].decoded += 1
         for index in matches:

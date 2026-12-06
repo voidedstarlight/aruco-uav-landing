@@ -95,6 +95,9 @@ class PadCamera:
                 self.marker_centres[marker] = np.r_[centre, 0.]
         backend = param("aruco_detector", "opencv")
         self.detector = make_detector(backend)
+        self.grayscale_fallback = param("aruco_grayscale_fallback", False)
+        if not isinstance(self.grayscale_fallback, bool):
+            raise ValueError("aruco_grayscale_fallback must be a boolean")
         self.camera_fault = None
         self.clahe = cv2.createCLAHE(1.0, (8, 8))
         self.lock = Lock()
@@ -170,13 +173,25 @@ class PadCamera:
             return None
         return np.median(list(centres.values()), axis=0)
 
-    def _detect_poses(self, image, marker_centres):
+    def prepare_marker_images(self, image):
         if image.shape[1::-1] != self.size:
             raise ValueError("Image dimensions differ from calibrated ROI")
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        gray = self.clahe.apply(gray)
-        corners, ids, _ = self.detector.detectMarkers(gray)
+        return self.clahe.apply(gray), gray
+
+    def detect_markers(self, enhanced, gray, target_ids):
+        """Decode the enhanced image, retrying on plain gray if the requested IDs are absent."""
+        corners, ids, _ = self.detector.detectMarkers(enhanced)
         decoded = [] if ids is None else ids.ravel().tolist()
+        if self.grayscale_fallback and not any(marker in target_ids for marker in decoded):
+            gray_corners, gray_ids, _ = self.detector.detectMarkers(gray)
+            if gray_ids is not None and gray_ids.size:
+                corners, decoded = gray_corners, gray_ids.ravel().tolist()
+        return corners, decoded
+
+    def _detect_poses(self, image, marker_centres):
+        enhanced, gray = self.prepare_marker_images(image)
+        corners, decoded = self.detect_markers(enhanced, gray, self.squares)
         outcome, poses = "target_absent", []
         for marker, square in self.squares.items():
             count = decoded.count(marker)

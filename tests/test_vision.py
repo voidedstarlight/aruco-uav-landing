@@ -42,6 +42,36 @@ class TestSquarePose(TestCase):
             with self.assertRaisesRegex(ImportError, "aruco_detector=aruco2"):
                 self.make_camera(aruco_detector="aruco2")
 
+    def test_plain_grayscale_can_recover_a_miss_without_reprocessing_a_hit(self):
+        image = np.full((480, 640, 3), [40, 90, 160], dtype=np.uint8)
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        enhanced = np.full_like(gray, 200)
+        read = (np.zeros((1, 4, 2)), np.array([[8]]), [])
+        other_id = (np.zeros((1, 4, 2)), np.array([[7]]), [])
+        pose = PadPose(np.array([0., 0., 1.]), np.array([0., 1., 0.]))
+        for enabled, detections, inputs, accepted in (
+                (True, [other_id, read], [enhanced, gray], True),
+                (True, [read], [enhanced], True),
+                (False, [other_id], [enhanced], False)):
+            with self.subTest(enabled=enabled, passes=len(inputs)):
+                camera = self.make_camera(aruco_grayscale_fallback=enabled)
+                self.addCleanup(camera.close)
+                camera.detector = MagicMock()
+                camera.clahe = MagicMock()
+                camera.loss_frames = MagicMock(wraps=camera.loss_frames)
+                camera.detector.detectMarkers.side_effect = detections
+                camera.clahe.apply.return_value = enhanced
+                with patch.object(camera, "solve_pose", return_value=(pose, "accepted")) as solve:
+                    self.assertIs(camera.locate_pose(image, 1.0), pose if accepted else None)
+                self.assertEqual(solve.call_count, int(accepted))
+                outcome = "accepted" if accepted else "target_absent"
+                camera.loss_frames.observe.assert_called_once_with(image, 1.0, outcome)
+                camera.clahe.apply.assert_called_once()
+                calls = camera.detector.detectMarkers.call_args_list
+                self.assertEqual(len(calls), len(inputs))
+                for call, expected in zip(calls, inputs):
+                    np.testing.assert_array_equal(call.args[0], expected)
+
     def test_rejection_images_match_logged_frame_and_original_pixels(self):
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         cases = [

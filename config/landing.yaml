@@ -14,6 +14,8 @@
     marker_length_m: 0.2218436
     marker_id: 8  # DICT_4X4_50
     aruco_detector: aruco2  # Standalone rmsalinas detector. Use opencv for the baseline.
+    # Retry on plain grayscale if CLAHE decodes no configured target ID.
+    aruco_grayscale_fallback: true
 
     nested_marker_id: 14
     nested_marker_length_m: 0.0198501
