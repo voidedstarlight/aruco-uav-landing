@@ -5,9 +5,10 @@
     camera_roi_offset_px: [8, 8]
     image_width_px: 1920
     image_height_px: 1200
-    # Evetar M118B0418W, 4 mm (2000036385). ChArUco held-out RMS: 0.567 px.
-    camera_matrix: [1148.008395831626, 0.0, 972.4340613374969, 0.0, 1149.5357491156262, 606.780904689578, 0.0, 0.0, 1.0]
-    distortion_coefficients: [-0.30293668227523174, 0.12607882823991556, -0.0012718502355792405, -0.0007072856115344126, -0.01042430945015516]
+    # Evetar M118B0418W, 4 mm (2000036385). intrinsics-05-12.yaml: 0.374 px fit RMS, 52 views.
+    # The fitted distortion model folds before reaching the four image corners.
+    camera_matrix: [1135.1136348541772, 0.0, 959.513053520005, 0.0, 1133.0534706069984, 630.7595290815681, 0.0, 0.0, 1.0]
+    distortion_coefficients: [-0.3038188137446788, 0.13886575331151169, -0.0004087507979476272, 0.0003463688463540651, -0.03811123376945856]
     # Black-square geometry measured on the printout (data/marker-coordinates.csv).
     marker_length_m: 0.2314
     marker_id: 8  # DICT_4X4_50
