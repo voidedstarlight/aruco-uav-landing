@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import cv2
 import numpy as np
+import yaml
 
 from aruco_uav_landing.vision import PadCamera, PadPose
 
@@ -218,6 +219,28 @@ class TestSquarePose(TestCase):
                     np.testing.assert_allclose(located[marker], position, atol=1e-6)
                 np.testing.assert_allclose(camera.locate_marker_median(image),
                                            np.median(marker_positions, axis=0), atol=1e-6)
+
+    def test_default_board_corners_match_the_measured_printout(self):
+        config = Path(__file__).resolve().parents[1] / "config" / "landing.yaml"
+        params = yaml.safe_load(config.read_text())["/**"]["ros__parameters"]
+        camera = self.make_camera(**{**params, "aruco_detector": "opencv"})
+        self.addCleanup(camera.close)
+        # Top-left and bottom-right black corners from data/marker-coordinates.csv.
+        measured_cm = {
+            8: [(2.12, 2.12), (25.26, 25.26)],
+            14: [(22.68, 12.70), (24.725, 14.745)],
+            20: [(0., 0.), (1.92, 1.92)],
+            21: [(0., 25.435), (1.92, 27.355)],
+            22: [(25.51, 25.43), (27.44, 27.36)],
+            23: [(25.49, 0.), (27.405, 1.915)],
+        }
+        self.assertEqual(camera.squares.keys(), measured_cm.keys())
+        origin = camera.squares[20][0] + camera.marker_centres[20]
+        for marker, expected in measured_cm.items():
+            with self.subTest(marker=marker):
+                corners = camera.squares[marker][[0, 2]] + camera.marker_centres.get(marker, 0.) - origin
+                down_right_cm = np.column_stack((-corners[:, 1], corners[:, 0])) * 100
+                np.testing.assert_allclose(down_right_cm, expected, atol=1e-10)
 
     def test_median_uses_each_accepted_pad_pose(self):
         camera = self.make_camera(nested_marker_id=14, corner_markers_enabled=True)
