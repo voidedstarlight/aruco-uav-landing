@@ -79,14 +79,20 @@ class PadCamera:
             gap = param("corner_marker_gap_m", 0.006)
             if not np.isfinite([corner_side, gap]).all() or corner_side <= 0 or gap < 0:
                 raise ValueError("Invalid corner marker length or gap")
+            # Older configs use a common side length and symmetric gaps.
             offset = side / 2 + gap + corner_side / 2
-            corner_square = self.square * (corner_side / side)
-            # All prints are upright. Board +X points right and +Y points up.
-            for marker, (x, y) in ((20, (-1, 1)), (21, (1, 1)), (22, (1, -1)), (23, (-1, -1))):
+            lengths = np.asarray(param("corner_marker_lengths_m", [corner_side] * 4), dtype=float)
+            offsets = np.asarray(param("corner_marker_offsets_xy_m",
+                                       [-offset, offset, offset, offset,
+                                        offset, -offset, -offset, -offset]), dtype=float)
+            if (lengths.shape != (4,) or offsets.shape != (8,)
+                    or not np.isfinite(np.r_[lengths, offsets]).all() or not (lengths > 0).all()):
+                raise ValueError("Expected four positive corner marker lengths and four finite right/up offsets")
+            for marker, length, centre in zip(range(20, 24), lengths, offsets.reshape(4, 2)):
                 if marker in self.squares:
                     raise ValueError(f"Corner marker ID {marker} is already in use")
-                self.squares[marker] = corner_square
-                self.marker_centres[marker] = np.array([x * offset, y * offset, 0.])
+                self.squares[marker] = self.square * (length / side)
+                self.marker_centres[marker] = np.r_[centre, 0.]
         backend = param("aruco_detector", "opencv")
         self.detector = make_detector(backend)
         self.camera_fault = None
