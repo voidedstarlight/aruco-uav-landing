@@ -9,22 +9,23 @@
     # The fitted distortion model folds before reaching the four image corners.
     camera_matrix: [1135.1136348541772, 0.0, 959.513053520005, 0.0, 1133.0534706069984, 630.7595290815681, 0.0, 0.0, 1.0]
     distortion_coefficients: [-0.3038188137446788, 0.13886575331151169, -0.0004087507979476272, 0.0003463688463540651, -0.03811123376945856]
-    # Black-square geometry measured on the printout (data/marker-coordinates.csv).
-    marker_length_m: 0.2314
+    # Reprinted board measured in inches (data/marker_coordinates_06_12.csv).
+    # Side lengths use the mean of measured width and height for the square pose model.
+    marker_length_m: 0.2218436
     marker_id: 8  # DICT_4X4_50
     aruco_detector: aruco2  # Standalone rmsalinas detector. Use opencv for the baseline.
 
     nested_marker_id: 14
-    nested_marker_length_m: 0.02045
-    nested_marker_offset_xy_m: [0.000325, -0.100125]  # Printed right, up relative to ID 8.
+    nested_marker_length_m: 0.0198501
+    nested_marker_offset_xy_m: [0.0003937, -0.0960374]  # Printed right, up relative to ID 8.
 
     # Viewed with ID 8 upright: 20 top-left, 21 top-right, 22 bottom-right,
     # 23 bottom-left. All four prints have the same orientation as ID 8.
     corner_markers_enabled: true
-    corner_marker_lengths_m: [0.0192, 0.0192, 0.0193, 0.01915]  # IDs 20 through 23.
+    corner_marker_lengths_m: [0.0194564, 0.0194437, 0.019431, 0.0194437]  # IDs 20 through 23.
     # Pairs of right/up offsets from the centre of ID 8, in the same ID order.
-    corner_marker_offsets_xy_m: [-0.1273, 0.1273, 0.12705, 0.1273,
-                                 0.12705, -0.12785, -0.127325, -0.127575]
+    corner_marker_offsets_xy_m: [-0.1226312, 0.1226312, 0.1222375, 0.1226312,
+                                 0.1222375, -0.1222375, -0.1226312, -0.1222375]
 
     # Nominal mount orientation. Image top points forward.
     camera_to_body: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]

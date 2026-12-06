@@ -229,19 +229,23 @@ class TestSquarePose(TestCase):
         params = yaml.safe_load(config.read_text())["/**"]["ros__parameters"]
         camera = self.make_camera(**{**params, "aruco_detector": "opencv"})
         self.addCleanup(camera.close)
-        # Top-left and bottom-right black corners from data/marker-coordinates.csv.
-        measured_cm = {
-            8: [(2.12, 2.12), (25.26, 25.26)],
-            14: [(22.68, 12.70), (24.725, 14.745)],
-            20: [(0., 0.), (1.92, 1.92)],
-            21: [(0., 25.435), (1.92, 27.355)],
-            22: [(25.51, 25.43), (27.44, 27.36)],
-            23: [(25.49, 0.), (27.405, 1.915)],
+        # Top-left and bottom-right black corners from data/marker_coordinates_06_12.csv.
+        measured_inches = {
+            8: [(0.844, 0.844), (9.578, 9.578)],
+            14: [(8.609, 4.828), (9.375, 5.625)],
+            20: [(0., 0.), (0.766, 0.766)],
+            21: [(0., 9.641), (0.766, 10.406)],
+            22: [(9.641, 9.641), (10.406, 10.406)],
+            23: [(9.641, 0.), (10.406, 0.766)],
         }
-        self.assertEqual(camera.squares.keys(), measured_cm.keys())
+        self.assertEqual(camera.squares.keys(), measured_inches.keys())
         origin = camera.squares[20][0] + camera.marker_centres[20]
-        for marker, expected in measured_cm.items():
+        for marker, measured in measured_inches.items():
             with self.subTest(marker=marker):
+                top_left_cm, bottom_right_cm = np.array(measured) * 2.54
+                centre_cm = (top_left_cm + bottom_right_cm) / 2
+                half_side_cm = (bottom_right_cm - top_left_cm).mean() / 2
+                expected = [centre_cm - half_side_cm, centre_cm + half_side_cm]
                 corners = camera.squares[marker][[0, 2]] + camera.marker_centres.get(marker, 0.) - origin
                 down_right_cm = np.column_stack((-corners[:, 1], corners[:, 0])) * 100
                 np.testing.assert_allclose(down_right_cm, expected, atol=1e-10)
