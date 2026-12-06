@@ -49,6 +49,19 @@ def capture_views(params, board, directory):
         if size != expected_size or (expected_offset != [-1, -1] and offset != expected_offset):
             raise ValueError(f"Camera ROI {size} at offset {offset} differs from the capture config")
 
+        if "exposure_us" in params:
+            camera.ExposureAuto.SetValue("Off")
+            camera.ExposureTime.SetValue(float(params["exposure_us"]))
+        if "gain_db" in params:
+            gain = float(params["gain_db"])
+            if gain == -1:
+                camera.AutoFunctionROISelector.SetValue("ROI1")
+                camera.AutoFunctionROIUseBrightness.SetValue(True)
+                camera.GainAuto.SetValue("Continuous")
+            else:
+                camera.GainAuto.SetValue("Off")
+                camera.Gain.SetValue(gain)
+
         directory.mkdir(parents=True, exist_ok=False)
         print(f"Saving {size[0]} x {size[1]} frames to {directory}", file=sys.stderr)
         frame_number = 0
@@ -119,7 +132,7 @@ def fit_intrinsics(object_points, image_points, size, offset):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG,
-                        help="ROS YAML with camera serial and expected ROI")
+                        help="ROS YAML with camera serial, ROI, exposure time, and gain")
     parser.add_argument("--output-dir", type=Path, help="New directory for PNGs and intrinsics.yaml")
     parser.add_argument("--square-mm", type=float, default=SQUARE_MM,
                         help=f"Measured length of a printed square in mm (default: {SQUARE_MM:g})")
