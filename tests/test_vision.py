@@ -219,6 +219,10 @@ class TestSquarePose(TestCase):
                     np.testing.assert_allclose(located[marker], position, atol=1e-6)
                 np.testing.assert_allclose(camera.locate_marker_median(image),
                                            np.median(marker_positions, axis=0), atol=1e-6)
+                pad_positions = camera.locate_pad_positions(image)
+                self.assertEqual(pad_positions.keys(), set(estimated))
+                for position in pad_positions.values():
+                    np.testing.assert_allclose(position, pad, atol=1e-6)
 
     def test_default_board_corners_match_the_measured_printout(self):
         config = Path(__file__).resolve().parents[1] / "config" / "landing.yaml"

@@ -158,6 +158,11 @@ class PadCamera:
         poses, _, _ = self._detect_poses(image, {})
         return {marker: pose.centre_camera_m for marker, pose in poses}
 
+    def locate_pad_positions(self, image):
+        """Return each marker's estimate of the shared pad origin in camera metres."""
+        poses, _, _ = self._detect_poses(image, self.marker_centres)
+        return {marker: pose.centre_camera_m for marker, pose in poses}
+
     def locate_marker_median(self, image):
         """Return the coordinate-wise median of valid marker centres in camera metres."""
         centres = self.locate_marker_positions(image)
