@@ -39,7 +39,7 @@
     xy_taper_min_speed_mps: 0.05       # Approach ceiling at/below terminal_height_m.
     px4_land_handoff_enabled: false       # Set false to finish the descent in Offboard.
     terminal_height_m: 0.20             # Height for the rejection and early XY stop checks.
-    terminal_entry_radius_m: 0.04       # Reject if lateral error exceeds this radius at low height.
+    terminal_entry_radius_m: 0.1       # Reject if lateral error exceeds this radius at low height.
     low_altitude_xy_stop_enabled: false # Offboard: false keeps XY guidance until the 0.40 m/s latch.
     retry_climb_m: 1.0                   # Climb relative to local altitude before restarting.
     max_frame_age_s: 0.330  # Controller freshness limit, measured from the frame timestamp.
