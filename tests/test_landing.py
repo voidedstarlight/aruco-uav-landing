@@ -193,7 +193,45 @@ class TestLanding(unittest.TestCase):
         for sequence in (3, 4, 5, 6):
             np.testing.assert_allclose(cycle(sequence, close_pose), [0., 0., DESCENT_RATE])
         np.testing.assert_allclose(cycle(7, close_pose), [0., 0., .40])
+
+        off_centre = PadPose(np.array([.0401, 0., .14]), np.array([1., 0., 0.]))
+        np.testing.assert_array_equal(cycle(8, off_centre), [0., 0., 0.])
+        self.assertTrue(node.rejection_active)
+        self.assertFalse(node.terminal)
         node.command_pub.publish.assert_not_called()
+
+    def test_disabled_low_altitude_xy_stop_tracks_until_close_camera_latch(self):
+        node = self.make_node(px4_land_handoff_enabled=False, low_altitude_xy_stop_enabled=False,
+                              camera_offset_body_m=[0., 0., -.11], prediction_steps=10)
+        start = monotonic()
+        status = VehicleStatus(arming_state=VehicleStatus.ARMING_STATE_ARMED,
+                               nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD)
+        node.active = True
+
+        def cycle(sequence, lens_height):
+            stamp = start + sequence * node.period
+            node.status, node.land = (stamp, status), (stamp, False)
+            node.velocities.append((stamp, np.zeros(2)))
+            node.attitudes.append((stamp, [1., 0., 0., 0.]))
+            pose = None if lens_height is None else PadPose(
+                np.array([.035, 0., lens_height]), np.array([1., 0., 0.]))
+            node.camera.latest_pose_with_sequence.return_value = sequence, (stamp, pose)
+            with patch("aruco_uav_landing.landing.monotonic", return_value=stamp):
+                node.tick()
+                node.publish_output()
+            return node.trajectory.publish.call_args.args[0].velocity
+
+        cycle(1, .40)
+        cycle(2, .40)
+        for sequence, lens_height in enumerate((.31, .14, .14, .14, .14), start=3):
+            command = cycle(sequence, lens_height)
+            self.assertGreater(np.linalg.norm(command[:2]), 0.)
+            self.assertEqual(command[2], DESCENT_RATE)
+            self.assertFalse(node.terminal)
+
+        np.testing.assert_allclose(cycle(8, .14), [0., 0., .40])
+        self.assertTrue(node.terminal)
+        np.testing.assert_allclose(cycle(9, None), [0., 0., .40])
 
     def test_terminal_speed_increase_requires_five_consecutive_low_camera_frames(self):
         node = self.make_node(px4_land_handoff_enabled=False, camera_fps=8.,
@@ -240,7 +278,7 @@ class TestLanding(unittest.TestCase):
         np.testing.assert_array_equal(node.trajectory.publish.call_args.args[0].velocity, [0., 0., 0.])
 
     def test_landing_rejection_climbs_one_metre_then_requires_a_new_pose(self):
-        node = self.make_node()
+        node = self.make_node(px4_land_handoff_enabled=False, low_altitude_xy_stop_enabled=False)
         start = monotonic()
         status = VehicleStatus(arming_state=VehicleStatus.ARMING_STATE_ARMED,
                                nav_state=VehicleStatus.NAVIGATION_STATE_OFFBOARD)

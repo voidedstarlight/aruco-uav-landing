@@ -91,6 +91,7 @@ class LandingNode(Node):
             raise ValueError("camera_fps must be positive")
         self.period = 1 / fps
         self.px4_land_handoff_enabled = param("px4_land_handoff_enabled", True)
+        self.low_altitude_xy_stop_enabled = param("low_altitude_xy_stop_enabled", True)
         self.terminal_height = param("terminal_height_m", 0.20)
         self.taper_start = param("xy_taper_start_height_m", 1.0)
         self.taper_floor = param("xy_taper_min_speed_mps", 0.05)
@@ -163,12 +164,11 @@ class LandingNode(Node):
         with self.output_lock:
             self.cached_command = None
         self.model.reset()
-        # Terminal entry stays latched across estimator resets until Offboard exit.
+        # Preserve terminal entry across estimator resets.
         if not self.terminal:
             self.descent_start = None
         self.low_since = self.last_request = None
-        self.close_camera_frames = 0
-        self.last_close_frame = None
+        self.reset_close_camera_streak()
         self.accept_after = monotonic() if accept_after is None else accept_after
         self.last_frame = None
         self.last_sequence = None
@@ -375,13 +375,16 @@ class LandingNode(Node):
         t = np.clip((height - self.terminal_height) / (self.taper_start - self.terminal_height), 0., 1.)
         return self.taper_floor + (MAX_XY_SPEED - self.taper_floor) * t**2 * (3. - 2. * t)
 
+    def reset_close_camera_streak(self):
+        self.close_camera_frames = 0
+        self.last_close_frame = None
+
     def terminal_down_command(self, now, sequence, frame):
         if self.close_camera_frames >= CLOSE_CAMERA_FRAMES:
             return CLOSE_DESCENT_RATE_MPS
         if (frame is None or frame[1] is None or frame[0] < self.accept_after
                 or not 0. <= now - frame[0] <= self.max_frame_age):
-            self.close_camera_frames = 0
-            self.last_close_frame = None
+            self.reset_close_camera_streak()
             return DESCENT_RATE
         stamp, pose = frame
         previous = self.last_close_frame
@@ -394,8 +397,7 @@ class LandingNode(Node):
             # Lens-to-pad height, with the vehicle-reference lever arm omitted.
             camera_height = body_to_ned(self.mount @ pose.centre_camera_m, attitude)[2]
         if not 0. < camera_height < CLOSE_CAMERA_HEIGHT_M:
-            self.close_camera_frames = 0
-            self.last_close_frame = None
+            self.reset_close_camera_streak()
             return DESCENT_RATE
         if previous is not None and (sequence != previous[0] + 1
                                      or not 0. < stamp - previous[1] <= 1.5 * self.period):
@@ -511,12 +513,7 @@ class LandingNode(Node):
             return
 
         sequence, frame = self.camera.latest_pose_with_sequence()
-        if self.terminal:
-            if not self.px4_land_handoff_enabled:
-                down = self.terminal_down_command(monotonic(), sequence, frame)
-                stage_command(ZERO_VELOCITY[:2], down)
-                finish("terminal descent")
-                return
+        if self.terminal and self.px4_land_handoff_enabled:
             stage_command(ZERO_VELOCITY[:2], 0.)
             if not self.land_request_timed_out and now - self.land_request_at >= LAND_CONFIRM_TIMEOUT_S:
                 self.land_request_timed_out = True
@@ -525,7 +522,18 @@ class LandingNode(Node):
             return
         elapsed_frames = 0 if self.last_sequence is None else sequence - self.last_sequence
 
+        def finish_terminal_descent(down, request_time):
+            if not self.terminal:
+                self.terminal = True
+                self.descent_start = request_time
+            stage_command(ZERO_VELOCITY[:2], down)
+            finish("terminal descent")
+
         def hold_for_frame(reason):
+            if self.terminal:
+                finish_terminal_descent(self.terminal_down_command(now, sequence, None), now)
+                return
+            self.reset_close_camera_streak()
             # Polling the same frame at 20 Hz does not consume more camera frames.
             # If the camera stops delivering, expire the second missing result
             # one acquisition period after the first freshness deadline.
@@ -537,7 +545,9 @@ class LandingNode(Node):
             # Match the precision of PX4's float32 distance estimate at the boundary.
             height_limit = (float(np.float32(self.terminal_height))
                             if self.range_height is not None else self.terminal_height)
-            if height > height_limit:
+            low = height <= height_limit
+            if not low and not self.terminal:
+                self.reset_close_camera_streak()
                 return False
 
             request_time = monotonic()
@@ -548,7 +558,8 @@ class LandingNode(Node):
                 hold_for_frame("stale_low_approach_inputs")
                 return True
 
-            if np.linalg.norm(position) > self.terminal_radius:
+            if low and np.linalg.norm(position) > self.terminal_radius:
+                self.terminal = False
                 self.restart(keep_heading=True)
                 self.rejection_active = True
                 if self.local_altitude is not None:
@@ -559,27 +570,28 @@ class LandingNode(Node):
                 finish("retry rejected")
                 return True
 
-            self.terminal = True
             if self.px4_land_handoff_enabled:
+                self.terminal = True
                 self.land_request_at = request_time
                 stage_command(ZERO_VELOCITY[:2], 0.)
                 finish("land pending")
                 self.send_vehicle_command(VehicleCommand.VEHICLE_CMD_NAV_LAND, current_position=True)
-            else:
-                self.descent_start = request_time
-                down = self.terminal_down_command(request_time, sequence, frame)
-                stage_command(ZERO_VELOCITY[:2], down)
-                finish("terminal descent")
-            return True
+                return True
+
+            down = self.terminal_down_command(request_time, sequence, frame)
+            if self.terminal or self.low_altitude_xy_stop_enabled or down == CLOSE_DESCENT_RATE_MPS:
+                finish_terminal_descent(down, request_time)
+                return True
+            return False
 
         if frame is None or frame[1] is None:
             return hold_for_frame("no_valid_pose")
         if frame[0] < self.accept_after:
-            return hold("frame_before_reset")
+            return hold_for_frame("frame_before_reset")
         if now - frame[0] > self.max_frame_age:
             return hold_for_frame("stale_frame")
         stamp, pose = frame
-        if stamp == self.last_frame:
+        if not self.terminal and stamp == self.last_frame:
             xy, down = self.command[:2], self.command[2]
             if self.range_height is not None:
                 if decide_low_approach(self.range_height, self.model.states[0][1], stamp):
@@ -592,29 +604,31 @@ class LandingNode(Node):
             stage_command(xy, down)
             finish()
             return
-        velocity = self.paired(self.velocities, stamp)
         attitude = self.paired(self.attitudes, stamp)
-        if velocity is None or attitude is None:
-            return hold_for_frame("unpaired_velocity" if velocity is None else "unpaired_attitude")
+        if attitude is None:
+            return hold_for_frame("unpaired_attitude")
+        velocity = self.paired(self.velocities, stamp) if not self.terminal else None
+        if not self.terminal and velocity is None:
+            return hold_for_frame("unpaired_velocity")
         try:
             pad = pad_vector_ned(pose.centre_camera_m, self.mount, self.lever, attitude)
-            heading, _ = pad_heading(pose.top_axis_camera, self.mount, attitude)
             position = -pad[:2]
+            if not self.terminal:
+                heading, _ = pad_heading(pose.top_axis_camera, self.mount, attitude)
+                if np.isfinite(heading):
+                    self.pad_yaw = heading
         except ValueError as exc:
             return hold_for_frame(str(exc))
         # Use contemporaneous vision when PX4 has no valid distance to ground.
         approach_height = self.range_height if self.range_height is not None else pad[2]
-        if np.isfinite(heading):
-            self.pad_yaw = heading
+        if not self.terminal and elapsed_frames > 2:
+            # Refill the model history after two or more missed observations.
+            self.restart(accept_after=stamp, keep_heading=True)
         if decide_low_approach(approach_height, position, stamp):
             return
         speed_limit = self.approach_speed_limit(approach_height)
 
         try:
-            if elapsed_frames > 2:
-                # Two or more observations passed between control reads. This
-                # fresh frame can be the first sample of the new warmup.
-                self.restart(accept_after=stamp, keep_heading=True)
             self.model.step(stamp, position, velocity, stage_command, skipped_frame=elapsed_frames == 2,
                             speed_limit=speed_limit)
             if self.command[2] > 0:
